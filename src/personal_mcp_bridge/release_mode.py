@@ -1,28 +1,4 @@
-"""Release / exposure mode helpers.
-
-These helpers centralise the difference between a private localhost session and
-a session that is (or may be) exposed to a remote network through a tunnel.
-
-Key ideas:
-
-1. ``public_mode_enabled()`` -- the operator has declared this process is meant
-   to be reachable from outside localhost (``BRIDGE_PUBLIC_MODE=1`` or the
-   common tunnel flag ``BRIDGE_TUNNEL_MODE=1``). In this mode the bridge fails
-   closed on unsafe convenience features.
-
-2. ``persistent_token_query_auth_allowed()`` -- whether a *persistent* bridge
-   token may be presented through the ``?token=`` URL parameter. URL tokens leak
-   through logs, history, proxies, analytics, and referrers, so persistent-token
-   URL auth is OFF by default and only enabled for local/dev convenience via
-   ``ALLOW_QUERY_TOKEN_AUTH=1``. It is always refused in public mode.
-
-3. ``include_local_paths()`` -- whether web-facing output may include absolute
-   local paths. OFF by default and always OFF in public mode; outputs expose
-   alias-relative references only.
-
-The startup refusal check (:func:`assert_release_mode_safe`) blocks the most
-dangerous combinations before the server begins serving in public mode.
-"""
+"""Release / exposure mode helpers."""
 
 from __future__ import annotations
 
@@ -39,11 +15,7 @@ def public_mode_enabled() -> bool:
 
 
 def persistent_token_query_auth_allowed() -> bool:
-    """Whether a persistent bridge token may be presented via ``?token=``.
-
-    Off by default. Enabled only by an explicit local/dev opt-in, and never
-    honoured in public/tunnel mode regardless of the flag.
-    """
+    """Whether a persistent bridge token may be presented via ``?token=``."""
     if public_mode_enabled():
         return False
     return _truthy("ALLOW_QUERY_TOKEN_AUTH")
@@ -57,21 +29,37 @@ def include_local_paths() -> bool:
 
 
 def generic_call_remote_allowed() -> bool:
-    """The generic ``/call`` dispatch endpoint is localhost-only by design.
-
-    It is never reachable for remote/forwarded requests. There is no flag to
-    relax this; remote callers must use the dedicated read-only endpoints.
-    """
+    """The generic ``/call`` dispatch endpoint is localhost-only by design."""
     return False
 
 
-def release_mode_problems() -> list[str]:
-    """Return unsafe-configuration strings for the current environment.
+def write_endpoints_enabled() -> bool:
+    """Whether limited write/edit endpoints should accept requests."""
+    return _truthy("BRIDGE_ENABLE_WRITES") or _truthy("ENABLE_LIMITED_WRITE")
 
-    Empty list means no blocking problem was detected. This is only meaningful
-    when :func:`public_mode_enabled` is true; in private/local mode the bridge
-    intentionally allows developer conveniences.
-    """
+
+def configured_write_token() -> str:
+    """Dedicated token for limited write/edit endpoints."""
+    return (
+        os.getenv("BRIDGE_WRITE_TOKEN", "").strip()
+        or os.getenv("WORKSPACE_WRITE_BRIDGE_TOKEN", "").strip()
+    )
+
+
+def write_token_configured() -> bool:
+    """True when a dedicated write token is configured."""
+    return bool(configured_write_token())
+
+
+def write_token_distinct_from_read_token() -> bool:
+    """True when write auth cannot accidentally share read endpoint auth."""
+    write_token = configured_write_token()
+    read_token = os.getenv("BRIDGE_TOKEN", "").strip()
+    return bool(write_token) and write_token != read_token
+
+
+def release_mode_problems() -> list[str]:
+    """Return unsafe-configuration strings for the current environment."""
     problems: list[str] = []
     if not public_mode_enabled():
         return problems
@@ -87,7 +75,7 @@ def release_mode_problems() -> list[str]:
     if _truthy("ALLOW_QUERY_TOKEN_AUTH"):
         problems.append(
             "ALLOW_QUERY_TOKEN_AUTH=1 is not honoured and must not be set in "
-            "public/tunnel mode; use short-lived session tokens instead."
+            "public/tunnel mode."
         )
 
     if _truthy("INCLUDE_LOCAL_PATHS"):
@@ -96,14 +84,29 @@ def release_mode_problems() -> list[str]:
             "web-facing output must expose alias-relative refs only."
         )
 
+    if write_endpoints_enabled():
+        write_token = configured_write_token()
+        if not write_token:
+            problems.append(
+                "BRIDGE_WRITE_TOKEN (or WORKSPACE_WRITE_BRIDGE_TOKEN) is required "
+                "when limited writes are enabled in public/tunnel mode."
+            )
+        elif len(write_token) < 32:
+            problems.append(
+                "BRIDGE_WRITE_TOKEN must be at least 32 characters when limited "
+                "writes are enabled in public/tunnel mode."
+            )
+        elif write_token == token:
+            problems.append(
+                "BRIDGE_WRITE_TOKEN must be distinct from BRIDGE_TOKEN in "
+                "public/tunnel mode."
+            )
+
     return problems
 
 
 def assert_release_mode_safe() -> None:
-    """Raise ``RuntimeError`` if public/tunnel mode is on with an unsafe combo.
-
-    Called at server startup. In private/local mode this is a no-op.
-    """
+    """Raise ``RuntimeError`` if public/tunnel mode is on with an unsafe combo."""
     problems = release_mode_problems()
     if problems:
         joined = "\n  - ".join(problems)
@@ -120,5 +123,8 @@ def startup_diagnostic() -> dict:
         "persistent_token_query_auth_allowed": persistent_token_query_auth_allowed(),
         "include_local_paths": include_local_paths(),
         "generic_call_remote_allowed": generic_call_remote_allowed(),
+        "write_endpoints_enabled": write_endpoints_enabled(),
+        "write_token_configured": write_token_configured(),
+        "write_token_distinct_from_read_token": write_token_distinct_from_read_token(),
         "problems": release_mode_problems(),
     }
