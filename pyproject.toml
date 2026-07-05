@@ -4,13 +4,13 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "personal-mcp-bridge"
-version = "0.1.0"
-description = "Minimal, read-only, allowlisted MCP bridge over local files (alpha)."
+version = "0.2.0"
+description = "Allowlisted MCP bridge over local files with optional limited writes."
 readme = "README.md"
 requires-python = ">=3.10"
 license = "MIT"
 license-files = ["LICENSE"]
-keywords = ["mcp", "read-only", "allowlist", "local-files", "bridge"]
+keywords = ["mcp", "allowlist", "local-files", "bridge", "workspace"]
 dependencies = [
     "starlette>=0.37",
     "uvicorn>=0.27",
