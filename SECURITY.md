@@ -1,48 +1,63 @@
 # Security
 
-This is alpha software. It is read-only by design, but read access to your
-files is still access. Treat the allowlist as the boundary that matters.
+This is alpha software. Read access to your files is still access, and optional
+write access can change data. Treat the allowlist and token boundaries as the
+parts that matter.
 
 ## Reporting
 
 Please open a private security advisory or contact the maintainers before
-filing a public issue for anything that could expose a user's files or token.
+filing a public issue for anything that could expose a user's files, tokens, or
+write surface.
 
 ## Design guarantees
 
 The bridge enforces these properties:
 
-1. Fail closed. No allowlisted roots means every request is refused. There is
+1. Fail closed. No allowlisted roots means file requests are refused. There is
    no implicit "serve my home directory" default.
 2. No traversal. Caller paths are POSIX-relative only. Absolute paths, `..`,
    drive letters, backslashes, and NUL bytes are rejected. Resolved paths must
    stay within the allowlisted root, and symlinks are not followed out of it.
-3. Read-only. There is no write, delete, move, or execute path anywhere in the
-   public surface.
-4. No URL tokens in public mode. A persistent token passed via `?token=` is
-   refused whenever public/tunnel mode is on, because URL tokens leak through
-   logs, proxies, history, and referrers.
-5. Localhost-only dispatch. The generic `/call` endpoint refuses any request
+3. Read-first defaults. Reads are available to authorized callers; writes are
+   disabled unless `BRIDGE_ENABLE_WRITES=1` is set.
+4. Dedicated write token. Limited write/edit endpoints use `BRIDGE_WRITE_TOKEN`
+   or the compatibility alias `WORKSPACE_WRITE_BRIDGE_TOKEN`. There is no
+   no-token local convenience path for writes.
+5. Text-only, bounded writes. Writes and edits are restricted to known text
+   extensions, capped by `BRIDGE_MAX_WRITE_BYTES`, and backed up before an
+   existing file is changed.
+6. No command execution. The public bridge does not expose shell commands,
+   agent runners, browser automation, GitHub credentials, or admin automation.
+7. No URL tokens in public mode. A persistent token passed via `?token=` is
+   refused whenever public/tunnel mode is on.
+8. Localhost-only dispatch. The generic `/call` endpoint refuses any request
    that is forwarded (`X-Forwarded-For`/`Forwarded`) or from a non-loopback
-   client. Remote callers can only reach the dedicated read-only endpoints.
-6. No path leakage. Web-facing responses reference files as
+   client. Remote callers can only reach dedicated endpoints.
+9. No path leakage. Web-facing responses reference files as
    `alias/relative/path`. Absolute local paths are emitted only when
    `INCLUDE_LOCAL_PATHS=1` in private mode, and never in public mode.
-7. Bounded reads. File reads and searches are size-capped so a caller cannot
-   exhaust memory.
+10. Bounded reads and searches. File reads and searches are size-capped so a
+    caller cannot exhaust memory.
 
 ## Public/tunnel mode
 
-Set `BRIDGE_PUBLIC_MODE=1` (or `BRIDGE_TUNNEL_MODE=1`) when the process may be
+Set `BRIDGE_PUBLIC_MODE=1` or `BRIDGE_TUNNEL_MODE=1` when the process may be
 reachable off-localhost. The bridge then refuses to start unless:
 
 - `BRIDGE_TOKEN` is set and at least 32 characters,
 - `ALLOW_QUERY_TOKEN_AUTH` is not set,
 - `INCLUDE_LOCAL_PATHS` is not set.
 
+When limited writes are enabled in public/tunnel mode, the bridge also refuses
+to start unless:
+
+- `BRIDGE_WRITE_TOKEN` or `WORKSPACE_WRITE_BRIDGE_TOKEN` is set,
+- the write token is at least 32 characters,
+- the write token is different from `BRIDGE_TOKEN`.
+
 ## What is intentionally absent
 
-No agent runner, no shell execution, no file writes, no persistent browser
-profile, no memory/audit/cache databases, no admin connector that could return
-a raw token or a `?token=` URL. These were excluded from the public bridge on
-purpose.
+No shell execution, no agent runner, no browser automation, no persistent
+browser profile, no memory/audit/cache databases, and no admin connector that
+could return a raw token or a `?token=` URL.
