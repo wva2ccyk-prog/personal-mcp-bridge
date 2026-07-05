@@ -1,30 +1,37 @@
 # personal-mcp-bridge
 
-A minimal, read-only bridge that lets an MCP client (or any HTTP caller) browse
-a few **allowlisted** local directories safely. It does three things:
+A small allowlisted bridge that lets an MCP client, ChatGPT connector, or HTTP
+caller work with explicitly configured local folders.
 
-- `list_roots` - list the directories you allowlisted, by public alias
-- `read_file` - read one text file inside an allowlisted root
-- `search` - search text files under an allowlisted root
+It exposes safe read tools by default and optional limited text-file writes when
+you deliberately enable a separate write surface.
 
-That is the whole surface. It is intentionally small.
+- `list_roots` / `GET /roots` - list configured aliases
+- `list_files` / `GET /files` - list one allowlisted directory
+- `read_file` / `GET /read` - read one bounded text file
+- `read_file_range` / `GET /read-range` - read a bounded line range
+- `tail_file` / `GET /tail` - read the end of a bounded text file
+- `read_multiple_files` - read several bounded files through `/call`
+- `get_file_info` / `GET /file-info` - inspect one allowlisted path
+- `search` / `GET /search` - search text files under an allowlisted root
+- `write_file_limited` / `POST /write` - optional overwrite-only text write
+- `edit_file_limited` / `POST /edit` - optional exact text edit with dry-run diff
 
 ## What this is not
 
-This is **not** a full personal automation layer. It does not run agents, write
-files, run shell commands, drive a browser, or keep any memory, audit, or cache
-database. It is an alpha, read-only file bridge with safe defaults. If you came
-looking for a do-everything assistant runtime, this is the deliberately boring,
-auditable subset.
+This is not a full personal automation layer. It does not run agents, execute
+shell commands, drive a browser, expose GitHub credentials, or keep a memory,
+audit, or cache database. Limited writes are off by default and never include
+command execution.
 
 ## Safety model in one paragraph
 
-Fail closed. With no roots configured, every request is blocked. Paths are
-relative-only with no traversal, no drive letters, and no symlink escapes. In
-public/tunnel mode the bridge refuses to start without a strong token, refuses
-tokens passed in the URL, refuses the generic `/call` endpoint for any
-forwarded/remote request, and never emits an absolute local path. See
-[SECURITY.md](SECURITY.md) and [THREAT_MODEL.md](THREAT_MODEL.md).
+Fail closed. With no roots configured, every file request is blocked. Paths are
+relative-only with no traversal, drive letters, backslashes, or symlink escapes.
+Public/tunnel mode refuses weak tokens, URL token auth, and local path leakage.
+Limited writes require `BRIDGE_ENABLE_WRITES=1` and a dedicated write token; in
+public/tunnel mode that write token must be strong and distinct from the read
+token. See [SECURITY.md](SECURITY.md) and [THREAT_MODEL.md](THREAT_MODEL.md).
 
 ## Install
 
@@ -36,19 +43,15 @@ python -m pip install -e .
 python -m pip install starlette uvicorn
 ```
 
-## Run the demo (no real files touched)
+## Run the demo
 
-The demo allowlists only the bundled synthetic `demo/mock_data` directory and
-exercises all three tools in-process:
+The demo allowlists only bundled synthetic data and exercises the read tools.
 
 ```bash
 python demo/run_demo.py
 ```
 
-You will see `list_roots`, a file read, a search hit on mock data, and a
-traversal attempt being refused.
-
-## Run the server against your own files
+## Run against your own files
 
 Allowlist one or more directories, then start the bridge on loopback:
 
@@ -62,21 +65,56 @@ Then:
 
 ```bash
 curl http://127.0.0.1:8787/roots
+curl "http://127.0.0.1:8787/files?root=notes&path=."
 curl "http://127.0.0.1:8787/read?root=notes&path=welcome.md"
 curl "http://127.0.0.1:8787/search?root=notes&q=budget"
 ```
 
-On loopback with no token set, local calls are allowed for convenience. To
+On loopback with no token set, local read calls are allowed for convenience. To
 require a token even locally, set `BRIDGE_TOKEN` and send
 `Authorization: Bearer <token>`.
 
+## Enable limited writes
+
+Writes are disabled unless you explicitly opt in. They require their own token
+and only affect text files inside an allowlisted root.
+
+```bash
+export BRIDGE_ENABLE_WRITES=1
+export BRIDGE_WRITE_TOKEN="$(python -c 'import secrets; print(secrets.token_urlsafe(32))')"
+```
+
+Overwrite a text file:
+
+```bash
+curl -X POST http://127.0.0.1:8787/write \
+  -H "Authorization: Bearer $BRIDGE_WRITE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"root":"notes","path":"welcome.md","content":"Hello\n","mode":"overwrite"}'
+```
+
+Dry-run an exact edit first:
+
+```bash
+curl -X POST http://127.0.0.1:8787/edit \
+  -H "Authorization: Bearer $BRIDGE_WRITE_TOKEN" \
+  -H "Content-Type: application/json" \
+  -d '{"root":"notes","path":"welcome.md","edits":[{"old_text":"Hello","new_text":"Hi"}]}'
+```
+
+Set `"dry_run": false` to apply the edit. Existing files are backed up under
+`.personal_mcp_bridge_backups/` inside the same allowlisted root.
+
 ## Exposing it beyond localhost
 
-Don't, unless you mean it. If you put this behind a tunnel, set
-`BRIDGE_PUBLIC_MODE=1` and a strong `BRIDGE_TOKEN` (>=32 chars). The bridge will
-refuse to start otherwise. Even then, only the dedicated read-only endpoints are
-remote-reachable; the generic `/call` dispatch stays localhost-only.
+Do not expose the bridge unless you mean it. If you put it behind a tunnel, set
+`BRIDGE_PUBLIC_MODE=1` and a strong `BRIDGE_TOKEN` (at least 32 characters).
+If limited writes are enabled in public/tunnel mode, also set a strong,
+different `BRIDGE_WRITE_TOKEN`.
+
+The generic `/call` dispatch endpoint stays localhost-only. Remote callers
+should use the dedicated endpoints.
 
 ## Status
 
-Alpha. Read-only. Expect rough edges. Issues and PRs welcome.
+Alpha. Safe defaults, explicit allowlists, optional limited writes.
