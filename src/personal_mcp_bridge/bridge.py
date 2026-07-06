@@ -11,18 +11,20 @@ from __future__ import annotations
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 import difflib
-import os
 import shutil
 from pathlib import Path
 from typing import Any
 
-from .fs_safety import iter_safe_files
+from .config import BridgeSettings, load_settings
+from .fs_safety import (
+    assert_public_path_allowed,
+    is_ignored_rel_path,
+    is_sensitive_rel_path,
+    iter_safe_files,
+)
 from .release_mode import include_local_paths
 from .roots import RootRegistry
 
-DEFAULT_MAX_READ_BYTES = 256 * 1024
-DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
-DEFAULT_MAX_WRITE_BYTES = 256 * 1024
 DEFAULT_MAX_MATCHES = 200
 DEFAULT_BACKUP_DIR_NAME = ".personal_mcp_bridge_backups"
 TEXT_EXTS = {
@@ -63,14 +65,7 @@ class SearchResult:
     query: str
     matches: list[SearchMatch] = field(default_factory=list)
     truncated: bool = False
-
-
-def _env_int(name: str, default: int) -> int:
-    try:
-        value = int(os.getenv(name, "").strip() or default)
-    except ValueError:
-        return default
-    return max(1, value)
+    limits: dict[str, int | bool] = field(default_factory=dict)
 
 
 def _clamp_text(text: str, max_chars: int) -> tuple[str, bool]:
@@ -92,28 +87,28 @@ class ReadOnlyBridge:
         self,
         registry: RootRegistry,
         *,
+        settings: BridgeSettings | None = None,
         max_read_bytes: int | None = None,
         max_file_bytes: int | None = None,
         max_write_bytes: int | None = None,
-        max_matches: int = DEFAULT_MAX_MATCHES,
+        max_matches: int | None = None,
     ) -> None:
         self.registry = registry
-        self.max_read_bytes = (
-            max_read_bytes
-            if max_read_bytes is not None
-            else _env_int("BRIDGE_MAX_READ_BYTES", DEFAULT_MAX_READ_BYTES)
-        )
-        self.max_file_bytes = (
-            max_file_bytes
-            if max_file_bytes is not None
-            else _env_int("BRIDGE_MAX_FILE_BYTES", DEFAULT_MAX_FILE_BYTES)
-        )
-        self.max_write_bytes = (
-            max_write_bytes
-            if max_write_bytes is not None
-            else _env_int("BRIDGE_MAX_WRITE_BYTES", DEFAULT_MAX_WRITE_BYTES)
-        )
-        self.max_matches = max_matches
+        self.settings = settings if settings is not None else load_settings()
+        self.max_read_chars = max_read_bytes or self.settings.read_max_chars
+        self.max_file_bytes = max_file_bytes or self.settings.search_max_file_bytes
+        self.max_write_chars = max_write_bytes or self.settings.write_max_chars
+        self.max_matches = max_matches or self.settings.max_matches or DEFAULT_MAX_MATCHES
+
+    @property
+    def max_read_bytes(self) -> int:
+        """Backward-compatible alias for older callers/tests."""
+        return self.max_read_chars
+
+    @property
+    def max_write_bytes(self) -> int:
+        """Backward-compatible alias for older callers/tests."""
+        return self.max_write_chars
 
     def list_roots(self) -> dict:
         """List allowlisted roots as public aliases."""
@@ -130,6 +125,9 @@ class ReadOnlyBridge:
         """List immediate children of an allowlisted directory."""
         root = self.registry.root_path(alias)
         resolved = self.registry.resolve(alias, rel_path)
+        rel_dir = resolved.relative_to(root).as_posix()
+        if rel_dir != ".":
+            assert_public_path_allowed(rel_dir)
         if not resolved.is_dir():
             raise NotADirectoryError(f"Not a directory: {alias}/{rel_path}")
         files = []
@@ -142,6 +140,8 @@ class ReadOnlyBridge:
             except (OSError, RuntimeError, ValueError):
                 continue
             rel = actual.relative_to(root).as_posix()
+            if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
+                continue
             item = {
                 "name": child.name,
                 "ref": self.registry.public_ref(alias, rel),
@@ -153,27 +153,36 @@ class ReadOnlyBridge:
                 item["local_path"] = str(actual)
             files.append(item)
         return {
-            "ref": self.registry.public_ref(alias, resolved.relative_to(root).as_posix()),
+            "ref": self.registry.public_ref(alias, rel_dir),
             "files": files,
         }
 
-    def read_file(self, alias: str, rel_path: str) -> dict:
-        """Read a single allowlisted text file, bounded by ``max_read_bytes``."""
+    def read_file(self, alias: str, rel_path: str, *, max_chars: int | None = None) -> dict:
+        """Read a single allowlisted text file, bounded by ``max_chars``."""
         resolved = self.registry.resolve(alias, rel_path)
-        if not resolved.is_file():
-            raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
-        data = resolved.read_bytes()
-        truncated = len(data) > self.max_read_bytes
-        if truncated:
-            data = data[: self.max_read_bytes]
-        text = data.decode("utf-8", errors="replace")
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
+        assert_public_path_allowed(rel)
+        if not resolved.is_file():
+            raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
+        limit = _bounded_int(
+            max_chars,
+            default=self.max_read_chars,
+            minimum=1,
+            maximum=self.max_read_chars,
+        )
+        data_cap = max(limit * 4, limit) + 1
+        with resolved.open("rb") as handle:
+            data = handle.read(data_cap)
+        text = data.decode("utf-8", errors="replace")
+        text, char_truncated = _clamp_text(text, limit)
+        truncated = char_truncated or len(data) >= data_cap or resolved.stat().st_size > len(data)
         result = {
             "ref": self.registry.public_ref(alias, rel),
             "content": text,
             "truncated": truncated,
             "bytes": len(data),
+            "limits": {"max_chars": limit},
         }
         if include_local_paths():
             result["local_path"] = str(resolved)
@@ -186,19 +195,27 @@ class ReadOnlyBridge:
         *,
         start_line: int = 1,
         line_count: int = 120,
+        max_chars: int | None = None,
     ) -> dict:
         """Read a bounded line range from an allowlisted file."""
         resolved = self.registry.resolve(alias, rel_path)
+        root = self.registry.root_path(alias)
+        rel = resolved.relative_to(root).as_posix()
+        assert_public_path_allowed(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
+        limit = _bounded_int(
+            max_chars,
+            default=self.max_read_chars,
+            minimum=1,
+            maximum=self.max_read_chars,
+        )
         lines = self._read_text_file(resolved).splitlines(keepends=True)
         start_line = _bounded_int(start_line, default=1, minimum=1, maximum=1_000_000)
         line_count = _bounded_int(line_count, default=120, minimum=1, maximum=1000)
         start_idx = start_line - 1
         end_idx = min(len(lines), start_idx + line_count)
-        text, truncated = _clamp_text("".join(lines[start_idx:end_idx]), self.max_read_bytes)
-        root = self.registry.root_path(alias)
-        rel = resolved.relative_to(root).as_posix()
+        text, truncated = _clamp_text("".join(lines[start_idx:end_idx]), limit)
         return {
             "ref": self.registry.public_ref(alias, rel),
             "start_line": start_line,
@@ -206,19 +223,34 @@ class ReadOnlyBridge:
             "total_lines": len(lines),
             "content": text,
             "truncated": truncated,
+            "limits": {"max_chars": limit},
         }
 
-    def tail_file(self, alias: str, rel_path: str, *, last_lines: int = 120) -> dict:
+    def tail_file(
+        self,
+        alias: str,
+        rel_path: str,
+        *,
+        last_lines: int = 120,
+        max_chars: int | None = None,
+    ) -> dict:
         """Read the last ``last_lines`` lines from an allowlisted file."""
         resolved = self.registry.resolve(alias, rel_path)
+        root = self.registry.root_path(alias)
+        rel = resolved.relative_to(root).as_posix()
+        assert_public_path_allowed(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
+        limit = _bounded_int(
+            max_chars,
+            default=self.max_read_chars,
+            minimum=1,
+            maximum=self.max_read_chars,
+        )
         lines = self._read_text_file(resolved).splitlines(keepends=True)
         last_lines = _bounded_int(last_lines, default=120, minimum=1, maximum=2000)
         start_idx = max(0, len(lines) - last_lines)
-        text, truncated = _clamp_text("".join(lines[start_idx:]), self.max_read_bytes)
-        root = self.registry.root_path(alias)
-        rel = resolved.relative_to(root).as_posix()
+        text, truncated = _clamp_text("".join(lines[start_idx:]), limit)
         return {
             "ref": self.registry.public_ref(alias, rel),
             "start_line": start_idx + 1,
@@ -226,6 +258,7 @@ class ReadOnlyBridge:
             "total_lines": len(lines),
             "content": text,
             "truncated": truncated,
+            "limits": {"max_chars": limit},
         }
 
     def read_multiple_files(
@@ -234,29 +267,36 @@ class ReadOnlyBridge:
         paths: list[str],
         *,
         max_chars_per_file: int | None = None,
+        max_chars: int | None = None,
     ) -> dict:
         """Read several files with per-file and total output caps."""
-        per_file = max_chars_per_file or min(self.max_read_bytes, 4000)
-        per_file = _bounded_int(per_file, default=4000, minimum=500, maximum=self.max_read_bytes)
+        total_limit = _bounded_int(
+            max_chars,
+            default=self.max_read_chars,
+            minimum=1,
+            maximum=self.max_read_chars,
+        )
+        per_file = max_chars_per_file or min(total_limit, 4000)
+        per_file = _bounded_int(per_file, default=4000, minimum=1, maximum=total_limit)
         results = []
         used = 0
         for raw in paths:
             item: dict[str, Any] = {"path": str(raw)}
-            remaining = self.max_read_bytes - used
+            remaining = total_limit - used
             if remaining <= 0:
                 item.update({"ok": False, "error": "total read cap exhausted"})
                 results.append(item)
                 continue
             try:
-                data = self.read_file(alias, str(raw))
-                text, truncated = _clamp_text(data["content"], min(per_file, remaining))
+                data = self.read_file(alias, str(raw), max_chars=min(per_file, remaining))
+                text = data["content"]
                 used += len(text)
                 item.update(
                     {
                         "ok": True,
                         "ref": data["ref"],
                         "content": text,
-                        "truncated": truncated or data["truncated"],
+                        "truncated": data["truncated"],
                     }
                 )
             except Exception as exc:  # per-file failures should not hide other files
@@ -265,9 +305,9 @@ class ReadOnlyBridge:
         return {
             "files": results,
             "limits": {
-                "max_chars": self.max_read_bytes,
+                "max_chars": total_limit,
                 "used_chars": used,
-                "truncated": used >= self.max_read_bytes,
+                "truncated": used >= total_limit,
             },
         }
 
@@ -276,6 +316,7 @@ class ReadOnlyBridge:
         resolved = self.registry.resolve(alias, rel_path)
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
+        assert_public_path_allowed(rel)
         info = {
             "ref": self.registry.public_ref(alias, rel),
             "relative_path": rel,
@@ -295,14 +336,28 @@ class ReadOnlyBridge:
             info["local_path"] = str(resolved)
         return info
 
-    def search(self, alias: str, query: str, *, case_sensitive: bool = False) -> SearchResult:
+    def search(
+        self,
+        alias: str,
+        query: str,
+        *,
+        case_sensitive: bool = False,
+        max_chars: int | None = None,
+    ) -> SearchResult:
         """Search text files under an allowlisted root for ``query``."""
         query = str(query or "")
-        result = SearchResult(query=query)
+        limit = _bounded_int(
+            max_chars,
+            default=self.max_read_chars,
+            minimum=1,
+            maximum=self.max_read_chars,
+        )
+        result = SearchResult(query=query, limits={"max_chars": limit, "used_chars": 0})
         if not query:
             return result
         root = self.registry.root_path(alias)
         needle = query if case_sensitive else query.lower()
+        used = 0
         for safe in iter_safe_files(
             root, allowed_exts=TEXT_EXTS, max_file_bytes=self.max_file_bytes
         ):
@@ -315,16 +370,21 @@ class ReadOnlyBridge:
             for lineno, line in enumerate(content.splitlines(), start=1):
                 hay = line if case_sensitive else line.lower()
                 if needle in hay:
-                    if len(result.matches) >= self.max_matches:
+                    snippet = line.strip()[:400]
+                    item_cost = len(safe.rel) + len(snippet) + 32
+                    if len(result.matches) >= self.max_matches or used + item_cost > limit:
                         result.truncated = True
+                        result.limits = {"max_chars": limit, "used_chars": used}
                         return result
+                    used += item_cost
                     result.matches.append(
                         SearchMatch(
                             ref=self.registry.public_ref(alias, safe.rel),
                             line=lineno,
-                            text=line.strip()[:400],
+                            text=snippet,
                         )
                     )
+        result.limits = {"max_chars": limit, "used_chars": used}
         return result
 
     def write_file_limited(
@@ -353,8 +413,10 @@ class ReadOnlyBridge:
         return {
             "ref": self.registry.public_ref(alias, rel),
             "backup_ref": backup_ref,
+            "chars": len(content),
             "bytes": len(content.encode("utf-8")),
             "truncated": False,
+            "limits": {"max_chars": self.max_write_chars},
         }
 
     def edit_file_limited(
@@ -421,7 +483,7 @@ class ReadOnlyBridge:
                 tofile=f"b/{rel}",
             )
         )
-        diff_out, diff_truncated = _clamp_text(diff, self.max_read_bytes)
+        diff_out, diff_truncated = _clamp_text(diff, self.max_read_chars)
         changed = before != after
         backup_ref = None
         if changed and not dry_run:
@@ -436,7 +498,7 @@ class ReadOnlyBridge:
             "backup_ref": backup_ref,
             "diff": diff_out,
             "limits": {
-                "max_chars": self.max_read_bytes,
+                "max_chars": self.max_read_chars,
                 "used_chars": len(diff_out),
                 "truncated": diff_truncated,
             },
@@ -446,7 +508,7 @@ class ReadOnlyBridge:
         data = path.read_bytes()
         if len(data) > self.max_file_bytes:
             raise ValueError(
-                f"File exceeds configured read cap of {self.max_file_bytes} bytes."
+                f"File exceeds configured search/read helper cap of {self.max_file_bytes} bytes."
             )
         return data.decode("utf-8", errors="replace")
 
@@ -454,6 +516,7 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         target = self.registry.resolve(alias, rel_path)
         rel = target.relative_to(root).as_posix()
+        assert_public_path_allowed(rel)
         return target, root, rel
 
     def _assert_text_target(self, target: Path, rel_path: str) -> None:
@@ -466,11 +529,11 @@ class ReadOnlyBridge:
             )
 
     def _check_write_size(self, content: str) -> None:
-        size = len(content.encode("utf-8"))
-        if size > self.max_write_bytes:
+        size = len(content)
+        if size > self.max_write_chars:
             raise ValueError(
-                f"Content exceeds configured write cap of {self.max_write_bytes} bytes "
-                f"({size} bytes)."
+                f"Content exceeds configured write cap of {self.max_write_chars} chars "
+                f"({size} chars)."
             )
 
     def _backup_file(self, alias: str, root: Path, target: Path) -> str:
