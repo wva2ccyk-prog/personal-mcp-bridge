@@ -6,21 +6,23 @@
 - Files that limited write/edit endpoints can change when explicitly enabled.
 - Bearer tokens for read and write surfaces.
 - The fact and layout of the operator's local filesystem.
+- MCP tool schemas and limits exposed to connected clients.
 
 ## Trust boundaries
 
 - Loopback caller is semi-trusted for read-only local use. In private mode with
   no read token, loopback may call read endpoints and localhost-only `/call`.
-- Write caller is separately trusted. Limited writes require
-  `BRIDGE_ENABLE_WRITES=1` and a dedicated write token even on loopback.
-- Remote/forwarded caller is untrusted. It can only reach dedicated endpoints
-  and must provide valid bearer tokens.
+- Read MCP caller is trusted to use read-only tools exposed through `POST /mcp`.
+- Write MCP caller is separately trusted. `POST /mcp-write` requires
+  `BRIDGE_ENABLE_WRITES=1` and a dedicated write token.
+- Remote/forwarded caller is untrusted. It can only reach dedicated endpoints and
+  must provide valid bearer tokens.
 
 ## Adversaries and mitigations
 
 1. Remote attacker without a token.
-   In public mode, dedicated endpoints require a valid bearer token; startup
-   refuses weak or missing tokens.
+   In public mode, dedicated endpoints and MCP endpoints require a valid bearer
+   token; startup refuses weak or missing tokens.
 
 2. Attacker trying path traversal or symlink escape.
    Paths are relative-only and validated; resolved paths must stay within the
@@ -34,7 +36,7 @@
 4. Accidental write exposure.
    Write endpoints are disabled by default, require a separate token, are
    text-extension-only, have size caps, and back up existing files before
-   applying changes.
+   applying changes. The read MCP endpoint does not list write tools.
 
 5. Command execution escalation.
    Out of scope by design. The bridge does not expose command execution,
@@ -44,8 +46,13 @@
    Responses use alias-relative refs. Absolute paths are emitted only with an
    explicit private-mode debug flag, never in public mode.
 
-7. Resource exhaustion.
-   Reads, searches, and writes are bounded.
+7. Secret file discovery.
+   Common secret, runtime, dependency, cache, and generated-output paths are
+   excluded from listing, direct reads, and search traversal.
+
+8. Resource exhaustion.
+   Reads, searches, writes, and JSON request bodies are bounded by runtime
+   limits. MCP tool schemas advertise the active read/write caps at startup.
 
 ## Out of scope
 
