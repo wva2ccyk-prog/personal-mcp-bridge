@@ -10,6 +10,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass, field
 
+from . import doc_parsers
 from .fs_safety import iter_safe_files
 from .release_mode import include_local_paths
 from .roots import RootRegistry
@@ -21,6 +22,22 @@ TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".cfg", ".log", ".py", ".js", ".ts", ".html", ".css",
 }
+# Document formats read via doc_parsers.extract_blocks() instead of a raw
+# bytes->utf-8 decode. Each format is only actually usable when its parser
+# library is installed (see doc_parsers.supported_extensions()); the base
+# install has none of them, so read_file/search fall back to being blind to
+# these extensions rather than erroring.
+DOCUMENT_EXTS = {".pdf", ".docx", ".pptx", ".xlsx"}
+
+
+def _block_location(block: dict) -> str | None:
+    """Compact page/section reference for a doc_parsers Block, e.g. "p.3" or
+    "Sheet1!2-5". Returns None if the block carries neither."""
+    page = block.get("page")
+    if page is not None:
+        return f"p.{page}"
+    section = block.get("section")
+    return section or None
 
 
 @dataclass
@@ -28,6 +45,7 @@ class SearchMatch:
     ref: str
     line: int
     text: str
+    loc: str | None = None
 
 
 @dataclass
@@ -67,11 +85,21 @@ class ReadOnlyBridge:
         return {"roots": roots, "empty": self.registry.is_empty}
 
     def read_file(self, alias: str, rel_path: str) -> dict:
-        """Read a single allowlisted text file, bounded by ``max_read_bytes``."""
+        """Read a single allowlisted file, bounded by ``max_read_bytes``.
+
+        PDF/DOCX/PPTX/XLSX files are rendered to text via ``doc_parsers``
+        (each block prefixed with a compact page/section citation) when the
+        corresponding optional parser library is installed; every other
+        extension keeps the plain bytes->utf-8 decode.
+        """
         resolved = self.registry.resolve(alias, rel_path)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
-        data = resolved.read_bytes()
+        ext = resolved.suffix.lower()
+        if ext in DOCUMENT_EXTS and ext in doc_parsers.supported_extensions():
+            data = self._render_document(resolved).encode("utf-8")
+        else:
+            data = resolved.read_bytes()
         truncated = len(data) > self.max_read_bytes
         if truncated:
             data = data[: self.max_read_bytes]
@@ -88,17 +116,68 @@ class ReadOnlyBridge:
             result["local_path"] = str(resolved)
         return result
 
+    @staticmethod
+    def _render_document(path) -> str:
+        """Concatenate a document's blocks into citation-prefixed text."""
+        try:
+            blocks = doc_parsers.extract_blocks(path)
+        except Exception:
+            return ""
+        parts = []
+        for block in blocks:
+            loc = _block_location(block)
+            text = block.get("text", "") or ""
+            parts.append(f"[{loc}] {text}" if loc else text)
+        return "\n\n".join(parts)
+
     def search(self, alias: str, query: str, *, case_sensitive: bool = False) -> SearchResult:
-        """Search text files under an allowlisted root for ``query``."""
+        """Search text and document files under an allowlisted root for ``query``.
+
+        Plain text files are matched line by line, as before. PDF/DOCX/PPTX/
+        XLSX files (when their optional parser library is installed) are
+        matched block by block via ``doc_parsers``; a matching block yields
+        one ``SearchMatch`` whose ``loc`` carries the page/section citation.
+        """
         query = str(query or "")
         result = SearchResult(query=query)
         if not query:
             return result
         root = self.registry.root_path(alias)
         needle = query if case_sensitive else query.lower()
+        searchable_exts = TEXT_EXTS | (DOCUMENT_EXTS & doc_parsers.supported_extensions())
         for safe in iter_safe_files(
-            root, allowed_exts=TEXT_EXTS, max_file_bytes=self.max_file_bytes
+            root, allowed_exts=searchable_exts, max_file_bytes=self.max_file_bytes
         ):
+            if safe.path.suffix.lower() in DOCUMENT_EXTS:
+                try:
+                    blocks = doc_parsers.extract_blocks(safe.path)
+                except Exception:
+                    continue
+                for block_idx, block in enumerate(blocks):
+                    block_text = block.get("text", "") or ""
+                    hay = block_text if case_sensitive else block_text.lower()
+                    if needle not in hay:
+                        continue
+                    if len(result.matches) >= self.max_matches:
+                        result.truncated = True
+                        return result
+                    snippet = next(
+                        (
+                            ln.strip()
+                            for ln in block_text.splitlines()
+                            if needle in (ln if case_sensitive else ln.lower())
+                        ),
+                        block_text.strip(),
+                    )
+                    result.matches.append(
+                        SearchMatch(
+                            ref=self.registry.public_ref(alias, safe.rel),
+                            line=block_idx,
+                            text=snippet[:400],
+                            loc=_block_location(block),
+                        )
+                    )
+                continue
             try:
                 content = safe.path.read_text("utf-8", errors="replace")
             except OSError:

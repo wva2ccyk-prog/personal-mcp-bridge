@@ -7,6 +7,18 @@ leaves alpha.
 
 ## [Unreleased]
 
+## [0.2.0] - 2026-07-08
+
+### Added
+- Optional document reading: `read_file` and `search` now understand
+  PDF/DOCX/PPTX/XLSX when the new `documents` extra
+  (`pip install personal-mcp-bridge[documents]`) is installed. `read_file`
+  renders each file as citation-prefixed text (e.g. `[p.3]`, `[Sheet1!2-5]`);
+  `search` matches block by block and reports the same citation in a new
+  optional `loc` field on each match. Still read-only; still degrades
+  gracefully (formats without their parser library installed are simply
+  absent) if the extra isn't installed.
+
 ### Changed
 - Modernized packaging license metadata to the SPDX `license = "MIT"` string
   plus `license-files`, removing the deprecated setuptools license table.
@@ -32,5 +44,6 @@ leaves alpha.
   requests, and never emits absolute local paths. See `SECURITY.md` and
   `THREAT_MODEL.md`.
 
-[Unreleased]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.1.0...HEAD
+[Unreleased]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.2.0...HEAD
+[0.2.0]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/releases/tag/v0.1.0

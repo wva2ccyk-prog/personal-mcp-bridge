@@ -136,7 +136,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                 "query": result.query,
                 "truncated": result.truncated,
                 "matches": [
-                    {"ref": m.ref, "line": m.line, "text": m.text}
+                    {
+                        "ref": m.ref,
+                        "line": m.line,
+                        "text": m.text,
+                        **({"loc": m.loc} if m.loc else {}),
+                    }
                     for m in result.matches
                 ],
             }

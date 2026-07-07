@@ -9,6 +9,11 @@ a few **allowlisted** local directories safely. It does three things:
 
 That is the whole surface. It is intentionally small.
 
+`read_file` and `search` also understand PDF/DOCX/PPTX/XLSX, citation-prefixed
+(e.g. `[p.3]`, `[Sheet1!2-5]`), when you install the optional `documents`
+extra (see below). Still read-only, and it degrades gracefully: without the
+extra, those formats are simply not there.
+
 ## What this is not
 
 This is **not** a full personal automation layer. It does not run agents, write
@@ -34,6 +39,14 @@ Requires Python 3.10+.
 python -m pip install -e .
 # or, just install the runtime deps:
 python -m pip install starlette uvicorn
+```
+
+To also read PDF/DOCX/PPTX/XLSX files, install the optional `documents`
+extra (pypdf, python-docx, python-pptx, openpyxl). The base install stays
+tiny without it:
+
+```bash
+python -m pip install -e ".[documents]"
 ```
 
 ## Run the demo (no real files touched)

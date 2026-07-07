@@ -6,4 +6,4 @@ search text. It is designed to fail closed and to never leak absolute local
 paths or auth tokens in any web-facing response.
 """
 
-__version__ = "0.1.0"
+__version__ = "0.2.0"

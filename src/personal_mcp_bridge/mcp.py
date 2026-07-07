@@ -64,7 +64,8 @@ def _search_payload(result: SearchResult) -> dict[str, Any]:
         "query": result.query,
         "truncated": result.truncated,
         "matches": [
-            {"ref": m.ref, "line": m.line, "text": m.text}
+            {"ref": m.ref, "line": m.line, "text": m.text,
+             **({"loc": m.loc} if m.loc else {})}
             for m in result.matches
         ],
     }

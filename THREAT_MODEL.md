@@ -36,6 +36,14 @@
 5. Resource exhaustion.
    Reads and searches are size- and match-bounded.
 
+6. Malicious document content (when the optional `documents` extra is
+   installed).
+   PDF/DOCX/PPTX/XLSX reads run third-party parser libraries (pypdf,
+   python-docx, python-pptx, openpyxl) on file content, which extends the
+   trust boundary to those libraries. Parsing stays read-only and never
+   executes document content; a parse failure degrades to no text rather than
+   raising.
+
 ## Out of scope
 
 - A malicious operator allowlisting a sensitive directory on purpose.
