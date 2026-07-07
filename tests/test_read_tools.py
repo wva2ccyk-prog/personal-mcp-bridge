@@ -1,0 +1,256 @@
+"""Tests for the bounded read helpers and secret-path hardening (v0.3.0)."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import pytest
+from starlette.testclient import TestClient
+
+from personal_mcp_bridge.bridge import ReadOnlyBridge
+from personal_mcp_bridge.fs_safety import PathSafetyError
+from personal_mcp_bridge.roots import RootRegistry
+from personal_mcp_bridge.server import create_app
+
+
+# --------------------------------------------------------------------------- #
+# Bridge-level read helpers
+# --------------------------------------------------------------------------- #
+
+
+def test_list_files_lists_immediate_children(registry):
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.list_files("notes", ".")
+    names = {item["name"] for item in out["files"]}
+    assert {"welcome.md", "todo.txt", "sub"} <= names
+    sub = next(item for item in out["files"] if item["name"] == "sub")
+    assert sub["is_dir"] is True
+    welcome = next(item for item in out["files"] if item["name"] == "welcome.md")
+    assert welcome["ref"] == "notes/welcome.md"
+    assert "local_path" not in welcome
+
+
+def test_read_file_range_returns_bounded_lines(registry, sample_root: Path):
+    (sample_root / "many.txt").write_text(
+        "".join(f"line{n}\n" for n in range(1, 21)), "utf-8"
+    )
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file_range("notes", "many.txt", start_line=3, line_count=2)
+    assert out["start_line"] == 3
+    assert out["end_line"] == 4
+    assert out["total_lines"] == 20
+    assert out["content"].replace("\r\n", "\n") == "line3\nline4\n"
+
+
+def test_tail_file_returns_last_lines(registry, sample_root: Path):
+    (sample_root / "many.txt").write_text(
+        "".join(f"line{n}\n" for n in range(1, 21)), "utf-8"
+    )
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.tail_file("notes", "many.txt", last_lines=2)
+    assert out["content"].replace("\r\n", "\n") == "line19\nline20\n"
+    assert out["end_line"] == 20
+
+
+def test_read_multiple_files_reads_each(registry):
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("notes", ["welcome.md", "todo.txt", "nope.md"])
+    by_path = {item["path"]: item for item in out["files"]}
+    assert by_path["welcome.md"]["ok"] is True
+    assert "budget" in by_path["welcome.md"]["content"]
+    assert by_path["todo.txt"]["ok"] is True
+    assert by_path["nope.md"]["ok"] is False
+
+
+def test_get_file_info_reports_metadata_without_local_path(registry):
+    bridge = ReadOnlyBridge(registry)
+    info = bridge.get_file_info("notes", "welcome.md")
+    assert info["ref"] == "notes/welcome.md"
+    assert info["is_file"] is True
+    assert info["suffix"] == ".md"
+    assert "modified_time_iso" in info
+    assert "local_path" not in info
+
+
+def test_read_file_max_chars_clamps_and_reports_limits(registry, sample_root: Path):
+    (sample_root / "big.txt").write_text("abcdefghij", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file("notes", "big.txt", max_chars=4)
+    assert out["content"] == "abcd"
+    assert out["truncated"] is True
+    assert out["limits"]["max_chars"] == 4
+
+
+# --------------------------------------------------------------------------- #
+# Secret / runtime path hardening
+# --------------------------------------------------------------------------- #
+
+
+def _secretful_registry(tmp_path: Path) -> tuple[RootRegistry, Path]:
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "note.md").write_text("public super here\n", "utf-8")
+    (root / ".env").write_text("SECRET=super-value\n", "utf-8")
+    (root / "token.txt").write_text("super-token\n", "utf-8")
+    secrets_dir = root / "secrets"
+    secrets_dir.mkdir()
+    (secrets_dir / "keys.txt").write_text("super-key\n", "utf-8")
+    runtime = root / "runtime"
+    runtime.mkdir()
+    (runtime / "settings.json").write_text("super-runtime\n", "utf-8")
+    return RootRegistry({"work": root}), root
+
+
+def test_secret_files_not_returned_by_search(tmp_path: Path):
+    registry, _ = _secretful_registry(tmp_path)
+    bridge = ReadOnlyBridge(registry)
+    result = bridge.search("work", "super")
+    refs = {m.ref for m in result.matches}
+    assert refs == {"work/note.md"}
+
+
+def test_secret_files_not_returned_by_list_files(tmp_path: Path):
+    registry, _ = _secretful_registry(tmp_path)
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.list_files("work", ".")
+    names = {item["name"] for item in out["files"]}
+    assert "note.md" in names
+    assert ".env" not in names
+    assert "token.txt" not in names
+    assert "runtime" not in names
+
+
+def test_secret_files_not_read_directly(tmp_path: Path):
+    registry, _ = _secretful_registry(tmp_path)
+    bridge = ReadOnlyBridge(registry)
+    for secret in (".env", "token.txt", "secrets/keys.txt", "runtime/settings.json"):
+        with pytest.raises(PathSafetyError):
+            bridge.read_file("work", secret)
+
+
+def test_read_multiple_files_skips_secret_files(tmp_path: Path):
+    registry, _ = _secretful_registry(tmp_path)
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("work", ["note.md", ".env", "token.txt"])
+    by_path = {item["path"]: item for item in out["files"]}
+    assert by_path["note.md"]["ok"] is True
+    assert by_path[".env"]["ok"] is False
+    assert by_path["token.txt"]["ok"] is False
+
+
+# --------------------------------------------------------------------------- #
+# HTTP + MCP surface
+# --------------------------------------------------------------------------- #
+
+
+def _client(registry) -> TestClient:
+    app = create_app(registry)
+    return TestClient(app, client=("127.0.0.1", 12345))
+
+
+def test_rest_read_and_search_obey_max_chars(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    monkeypatch.setenv("BRIDGE_READ_MAX_CHARS", "12")
+    (tmp_path / "note.md").write_text("alpha beta gamma\n", "utf-8")
+    client = _client(RootRegistry({"work": tmp_path}))
+
+    read = client.get(
+        "/read?root=work&path=note.md&max_chars=5",
+        headers={"Authorization": "Bearer reader-token"},
+    )
+    assert read.status_code == 200
+    assert read.json()["content"] == "alpha"
+    assert read.json()["truncated"] is True
+    assert read.json()["limits"]["max_chars"] == 5
+
+    search = client.get(
+        "/search?root=work&q=alpha&max_chars=12",
+        headers={"Authorization": "Bearer reader-token"},
+    )
+    assert search.status_code == 200
+    assert search.json()["limits"]["max_chars"] == 12
+
+
+def test_rest_new_read_endpoints(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    (tmp_path / "note.md").write_text("l1\nl2\nl3\n", "utf-8")
+    client = _client(RootRegistry({"work": tmp_path}))
+    headers = {"Authorization": "Bearer reader-token"}
+
+    files = client.get("/files?root=work&path=.", headers=headers)
+    assert files.status_code == 200
+    assert "note.md" in {item["name"] for item in files.json()["files"]}
+
+    info = client.get("/file-info?root=work&path=note.md", headers=headers)
+    assert info.status_code == 200
+    assert info.json()["is_file"] is True
+
+    tail = client.get("/tail?root=work&path=note.md&last_lines=1", headers=headers)
+    assert tail.status_code == 200
+    assert tail.json()["content"].replace("\r\n", "\n") == "l3\n"
+
+
+def test_rest_secret_paths_blocked(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    root = tmp_path / "work"
+    root.mkdir()
+    (root / "note.md").write_text("public super\n", "utf-8")
+    runtime = root / "runtime"
+    runtime.mkdir()
+    (runtime / "settings.json").write_text("super-secret\n", "utf-8")
+    client = _client(RootRegistry({"work": root}))
+    headers = {"Authorization": "Bearer reader-token"}
+
+    listing = client.get("/files?root=work&path=.", headers=headers)
+    assert listing.status_code == 200
+    assert "runtime" not in {item["name"] for item in listing.json()["files"]}
+
+    blocked = client.get("/read?root=work&path=runtime/settings.json", headers=headers)
+    assert blocked.status_code == 403
+
+    search = client.get("/search?root=work&q=super", headers=headers)
+    assert search.status_code == 200
+    assert {m["ref"] for m in search.json()["matches"]} == {"work/note.md"}
+
+
+def _mcp_call(client: TestClient, token: str, method: str, params: dict | None = None):
+    return client.post(
+        "/mcp",
+        headers={"Authorization": f"Bearer {token}"},
+        json={"jsonrpc": "2.0", "id": 1, "method": method, "params": params or {}},
+    )
+
+
+def test_mcp_tools_list_uses_runtime_limits_and_omits_writes(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    monkeypatch.setenv("BRIDGE_READ_MAX_CHARS", "321")
+    client = _client(RootRegistry({"work": tmp_path}))
+
+    response = _mcp_call(client, "reader-token", "tools/list")
+    assert response.status_code == 200
+    tools = response.json()["result"]["tools"]
+    names = {tool["name"] for tool in tools}
+    read_tool = next(tool for tool in tools if tool["name"] == "read_file")
+    assert read_tool["inputSchema"]["properties"]["max_chars"]["maximum"] == 321
+    # New read tools are advertised; no write tools ever are.
+    assert {"list_files", "read_file_range", "tail_file", "read_multiple_files",
+            "get_file_info"} <= names
+    assert "write_file_limited" not in names
+    assert "edit_file_limited" not in names
+
+
+def test_mcp_read_file_call_returns_structured_content(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    (tmp_path / "note.md").write_text("hello world", "utf-8")
+    client = _client(RootRegistry({"work": tmp_path}))
+
+    response = _mcp_call(
+        client,
+        "reader-token",
+        "tools/call",
+        {"name": "read_file", "arguments": {"root": "work", "path": "note.md", "max_chars": 5}},
+    )
+    assert response.status_code == 200
+    payload = response.json()["result"]
+    assert payload["structuredContent"]["content"] == "hello"
+    assert payload["structuredContent"]["truncated"] is True

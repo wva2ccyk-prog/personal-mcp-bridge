@@ -7,6 +7,29 @@ leaves alpha.
 
 ## [Unreleased]
 
+## [0.3.0] - 2026-07-08
+
+### Added
+- New bounded read tools alongside the existing `list_roots`/`read_file`/
+  `search`: `list_files` (list one allowlisted directory), `read_file_range`
+  (read a bounded line range), `tail_file` (read the end of a file),
+  `read_multiple_files` (read several files with per-file and total caps), and
+  `get_file_info` (inspect path metadata without leaking local paths). They are
+  exposed over MCP (`tools/list`/`tools/call` and `POST /mcp`), the
+  localhost-only `POST /call` dispatcher, and dedicated HTTP endpoints
+  (`GET /files`, `/read-range`, `/tail`, `/file-info`). `read_multiple_files`
+  reuses the `read_file` path, so it stays document-aware. Still read-only.
+- Character caps for read/search output: `read_file` and `search` accept an
+  optional `max_chars` (capped by `BRIDGE_READ_MAX_CHARS`) and report the
+  applied `limits` in their response.
+
+### Security
+- Secret/runtime path hardening: listing, direct reads, and search traversal now
+  skip common secret, runtime, dependency, cache, and generated-output paths
+  (`.env*`, token/secret/credential-like filenames, key material, databases,
+  logs, backups, `.git`, virtualenvs, `node_modules`, caches, and generated
+  output folders). Secret files are never listed, read, or matched by search.
+
 ## [0.2.0] - 2026-07-08
 
 ### Added
@@ -44,6 +67,7 @@ leaves alpha.
   requests, and never emits absolute local paths. See `SECURITY.md` and
   `THREAT_MODEL.md`.
 
-[Unreleased]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.2.0...HEAD
+[Unreleased]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.3.0...HEAD
+[0.3.0]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.2.0...v0.3.0
 [0.2.0]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/compare/v0.1.0...v0.2.0
 [0.1.0]: https://github.com/wva2ccyk-prog/personal-mcp-bridge/releases/tag/v0.1.0

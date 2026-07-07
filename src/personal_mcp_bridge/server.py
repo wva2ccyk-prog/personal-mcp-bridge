@@ -2,8 +2,10 @@
 
 Exposure rules enforced here:
 
-- Dedicated read-only endpoints (``/roots``, ``/read``, ``/search``) are the
-  only remote-reachable surface. They require a bearer token in public mode.
+- Dedicated read-only endpoints (``/roots``, ``/files``, ``/read``,
+  ``/read-range``, ``/tail``, ``/file-info``, ``/search``) and the read MCP
+  endpoint (``POST /mcp``) are the only remote-reachable surface. They require a
+  bearer token in public mode.
 - A persistent token presented via ``?token=`` is refused in public mode and
   only honoured locally when ``ALLOW_QUERY_TOKEN_AUTH=1`` is set.
 - The generic ``/call`` dispatch endpoint is localhost-only. Any request that
@@ -11,20 +13,27 @@ Exposure rules enforced here:
   refused with 403.
 - No response ever contains an absolute local path or the auth token unless
   local-path debug output is explicitly enabled in private mode.
+
+There is no mutating endpoint and no separate mutation credential anywhere in
+this surface: the bridge is read-only.
 """
 
 from __future__ import annotations
 
 import ipaddress
+import json
 import os
+from typing import Any
 
 from starlette.applications import Starlette
 from starlette.requests import Request
-from starlette.responses import JSONResponse
+from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
 
-from .bridge import ReadOnlyBridge
+from .bridge import ReadOnlyBridge, SearchResult
+from .config import load_settings
 from .fs_safety import PathSafetyError
+from .mcp import handle_json_rpc
 from .release_mode import (
     assert_release_mode_safe,
     persistent_token_query_auth_allowed,
@@ -94,13 +103,86 @@ def _authorized(request: Request) -> tuple[bool, str]:
     return False, "remote-without-token"
 
 
+def _query_int(request: Request, name: str) -> int | None:
+    raw = request.query_params.get(name)
+    if raw is None or raw == "":
+        return None
+    try:
+        return int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer")
+
+
+def _search_payload(result: SearchResult) -> dict:
+    return {
+        "query": result.query,
+        "truncated": result.truncated,
+        "limits": result.limits,
+        "matches": [
+            {
+                "ref": match.ref,
+                "line": match.line,
+                "text": match.text,
+                **({"loc": match.loc} if match.loc else {}),
+            }
+            for match in result.matches
+        ],
+    }
+
+
+def _handle_bridge_error(exc: Exception) -> JSONResponse:
+    if isinstance(exc, PathSafetyError):
+        return JSONResponse({"error": str(exc)}, status_code=403)
+    if isinstance(exc, PermissionError):
+        return JSONResponse({"error": str(exc)}, status_code=403)
+    if isinstance(exc, FileNotFoundError):
+        return JSONResponse({"error": str(exc)}, status_code=404)
+    if isinstance(exc, (IsADirectoryError, NotADirectoryError, ValueError)):
+        return JSONResponse({"error": str(exc)}, status_code=400)
+    return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+
+
+async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | JSONResponse:
+    raw_length = request.headers.get("content-length")
+    if raw_length:
+        try:
+            if int(raw_length) > max_body_bytes:
+                return JSONResponse(
+                    {"error": f"request body exceeds {max_body_bytes} bytes"},
+                    status_code=413,
+                )
+        except ValueError:
+            return JSONResponse({"error": "invalid-content-length"}, status_code=400)
+
+    body = await request.body()
+    if len(body) > max_body_bytes:
+        return JSONResponse(
+            {"error": f"request body exceeds {max_body_bytes} bytes"},
+            status_code=413,
+        )
+    try:
+        payload = json.loads(body.decode("utf-8") if body else "{}")
+    except (UnicodeDecodeError, json.JSONDecodeError):
+        return JSONResponse({"error": "invalid-json"}, status_code=400)
+    if not isinstance(payload, dict):
+        return JSONResponse({"error": "json-object-required"}, status_code=400)
+    return payload
+
+
 def create_app(registry: RootRegistry | None = None) -> Starlette:
     registry = registry if registry is not None else RootRegistry.from_env()
-    bridge = ReadOnlyBridge(registry)
+    settings = load_settings()
+    bridge = ReadOnlyBridge(registry, settings=settings)
     assert_release_mode_safe()
 
     async def health(request: Request) -> JSONResponse:
-        return JSONResponse({"status": "ok", "exposure": startup_diagnostic()})
+        return JSONResponse(
+            {
+                "status": "ok",
+                "exposure": startup_diagnostic(),
+                "limits": settings.as_public_dict(),
+            }
+        )
 
     async def roots(request: Request) -> JSONResponse:
         ok, reason = _authorized(request)
@@ -108,44 +190,160 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
             return JSONResponse({"error": reason}, status_code=403)
         return JSONResponse(bridge.list_roots())
 
+    async def list_files(request: Request) -> JSONResponse:
+        ok, reason = _authorized(request)
+        if not ok:
+            return JSONResponse({"error": reason}, status_code=403)
+        try:
+            return JSONResponse(
+                bridge.list_files(
+                    request.query_params.get("root", ""),
+                    request.query_params.get("path", "."),
+                )
+            )
+        except Exception as exc:
+            return _handle_bridge_error(exc)
+
     async def read_file(request: Request) -> JSONResponse:
         ok, reason = _authorized(request)
         if not ok:
             return JSONResponse({"error": reason}, status_code=403)
-        alias = request.query_params.get("root", "")
-        path = request.query_params.get("path", "")
         try:
-            return JSONResponse(bridge.read_file(alias, path))
-        except PathSafetyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-        except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            return JSONResponse(
+                bridge.read_file(
+                    request.query_params.get("root", ""),
+                    request.query_params.get("path", ""),
+                    max_chars=_query_int(request, "max_chars"),
+                )
+            )
+        except Exception as exc:
+            return _handle_bridge_error(exc)
+
+    async def read_range(request: Request) -> JSONResponse:
+        ok, reason = _authorized(request)
+        if not ok:
+            return JSONResponse({"error": reason}, status_code=403)
+        try:
+            return JSONResponse(
+                bridge.read_file_range(
+                    request.query_params.get("root", ""),
+                    request.query_params.get("path", ""),
+                    start_line=int(request.query_params.get("start_line", "1")),
+                    line_count=int(request.query_params.get("line_count", "120")),
+                    max_chars=_query_int(request, "max_chars"),
+                )
+            )
+        except Exception as exc:
+            return _handle_bridge_error(exc)
+
+    async def tail(request: Request) -> JSONResponse:
+        ok, reason = _authorized(request)
+        if not ok:
+            return JSONResponse({"error": reason}, status_code=403)
+        try:
+            return JSONResponse(
+                bridge.tail_file(
+                    request.query_params.get("root", ""),
+                    request.query_params.get("path", ""),
+                    last_lines=int(request.query_params.get("last_lines", "120")),
+                    max_chars=_query_int(request, "max_chars"),
+                )
+            )
+        except Exception as exc:
+            return _handle_bridge_error(exc)
+
+    async def file_info(request: Request) -> JSONResponse:
+        ok, reason = _authorized(request)
+        if not ok:
+            return JSONResponse({"error": reason}, status_code=403)
+        try:
+            return JSONResponse(
+                bridge.get_file_info(
+                    request.query_params.get("root", ""),
+                    request.query_params.get("path", ""),
+                )
+            )
+        except Exception as exc:
+            return _handle_bridge_error(exc)
 
     async def search(request: Request) -> JSONResponse:
         ok, reason = _authorized(request)
         if not ok:
             return JSONResponse({"error": reason}, status_code=403)
-        alias = request.query_params.get("root", "")
-        query = request.query_params.get("q", "")
         try:
-            result = bridge.search(alias, query)
-        except PathSafetyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-        return JSONResponse(
-            {
-                "query": result.query,
-                "truncated": result.truncated,
-                "matches": [
-                    {
-                        "ref": m.ref,
-                        "line": m.line,
-                        "text": m.text,
-                        **({"loc": m.loc} if m.loc else {}),
-                    }
-                    for m in result.matches
-                ],
-            }
-        )
+            result = bridge.search(
+                request.query_params.get("root", ""),
+                request.query_params.get("q", ""),
+                case_sensitive=request.query_params.get("case_sensitive", "").lower()
+                in {"1", "true", "yes", "on"},
+                max_chars=_query_int(request, "max_chars"),
+            )
+            return JSONResponse(_search_payload(result))
+        except Exception as exc:
+            return _handle_bridge_error(exc)
+
+    def _dispatch_read(tool: str, args: dict[str, Any]) -> JSONResponse | None:
+        if tool == "list_roots":
+            return JSONResponse(bridge.list_roots())
+        if tool == "list_files":
+            return JSONResponse(
+                bridge.list_files(args.get("root", ""), args.get("path", "."))
+            )
+        if tool == "read_file":
+            return JSONResponse(
+                bridge.read_file(
+                    args.get("root", ""),
+                    args.get("path", ""),
+                    max_chars=args.get("max_chars"),
+                )
+            )
+        if tool == "read_file_range":
+            return JSONResponse(
+                bridge.read_file_range(
+                    args.get("root", ""),
+                    args.get("path", ""),
+                    start_line=args.get("start_line", 1),
+                    line_count=args.get("line_count", 120),
+                    max_chars=args.get("max_chars"),
+                )
+            )
+        if tool == "tail_file":
+            return JSONResponse(
+                bridge.tail_file(
+                    args.get("root", ""),
+                    args.get("path", ""),
+                    last_lines=args.get("last_lines", 120),
+                    max_chars=args.get("max_chars"),
+                )
+            )
+        if tool == "read_multiple_files":
+            paths = args.get("paths") or []
+            if isinstance(paths, str):
+                paths = [paths]
+            return JSONResponse(
+                bridge.read_multiple_files(
+                    args.get("root", ""),
+                    [str(path) for path in paths],
+                    max_chars_per_file=args.get("max_chars_per_file"),
+                    max_chars=args.get("max_chars"),
+                )
+            )
+        if tool == "get_file_info":
+            return JSONResponse(
+                bridge.get_file_info(args.get("root", ""), args.get("path", ""))
+            )
+        if tool == "search":
+            return JSONResponse(
+                _search_payload(
+                    bridge.search(
+                        args.get("root", ""),
+                        args.get("q", ""),
+                        case_sensitive=bool(args.get("case_sensitive", False)),
+                        max_chars=args.get("max_chars"),
+                    )
+                )
+            )
+        return None
 
     async def call(request: Request) -> JSONResponse:
         # Generic dispatch is localhost-only and never reachable remotely.
@@ -156,42 +354,43 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
         ok, reason = _authorized(request)
         if not ok:
             return JSONResponse({"error": reason}, status_code=403)
-        try:
-            payload = await request.json()
-        except (ValueError, TypeError):
-            return JSONResponse({"error": "invalid-json"}, status_code=400)
+        payload = await _json_body(request, settings.http_max_body_bytes)
+        if isinstance(payload, JSONResponse):
+            return payload
         tool = payload.get("tool")
         args = payload.get("args") or {}
+        if not isinstance(args, dict):
+            return JSONResponse({"error": "args-object-required"}, status_code=400)
         try:
-            if tool == "list_roots":
-                return JSONResponse(bridge.list_roots())
-            if tool == "read_file":
-                return JSONResponse(
-                    bridge.read_file(args.get("root", ""), args.get("path", ""))
-                )
-            if tool == "search":
-                result = bridge.search(args.get("root", ""), args.get("q", ""))
-                return JSONResponse(
-                    {
-                        "query": result.query,
-                        "truncated": result.truncated,
-                        "matches": [
-                            {"ref": m.ref, "line": m.line, "text": m.text}
-                            for m in result.matches
-                        ],
-                    }
-                )
-        except PathSafetyError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=403)
-        except FileNotFoundError as exc:
-            return JSONResponse({"error": str(exc)}, status_code=404)
+            response = _dispatch_read(str(tool), args)
+            if response is not None:
+                return response
+        except Exception as exc:
+            return _handle_bridge_error(exc)
         return JSONResponse({"error": f"unknown-tool: {tool}"}, status_code=400)
+
+    async def mcp_read(request: Request) -> Response:
+        ok, reason = _authorized(request)
+        if not ok:
+            return JSONResponse({"error": reason}, status_code=403)
+        payload = await _json_body(request, settings.http_max_body_bytes)
+        if isinstance(payload, JSONResponse):
+            return payload
+        response = handle_json_rpc(bridge, payload)
+        if response is None:
+            return Response(status_code=204)
+        return JSONResponse(response)
 
     routes = [
         Route("/health", health, methods=["GET"]),
         Route("/roots", roots, methods=["GET"]),
+        Route("/files", list_files, methods=["GET"]),
         Route("/read", read_file, methods=["GET"]),
+        Route("/read-range", read_range, methods=["GET"]),
+        Route("/tail", tail, methods=["GET"]),
+        Route("/file-info", file_info, methods=["GET"]),
         Route("/search", search, methods=["GET"]),
         Route("/call", call, methods=["POST"]),
+        Route("/mcp", mcp_read, methods=["POST"]),
     ]
     return Starlette(routes=routes)

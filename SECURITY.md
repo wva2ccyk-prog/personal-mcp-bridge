@@ -18,7 +18,9 @@ The bridge enforces these properties:
    drive letters, backslashes, and NUL bytes are rejected. Resolved paths must
    stay within the allowlisted root, and symlinks are not followed out of it.
 3. Read-only. There is no write, delete, move, or execute path anywhere in the
-   public surface.
+   public surface. Every tool (`list_roots`, `list_files`, `read_file`,
+   `read_file_range`, `tail_file`, `read_multiple_files`, `get_file_info`,
+   `search`) only reads.
 4. No URL tokens in public mode. A persistent token passed via `?token=` is
    refused whenever public/tunnel mode is on, because URL tokens leak through
    logs, proxies, history, and referrers.
@@ -28,8 +30,14 @@ The bridge enforces these properties:
 6. No path leakage. Web-facing responses reference files as
    `alias/relative/path`. Absolute local paths are emitted only when
    `INCLUDE_LOCAL_PATHS=1` in private mode, and never in public mode.
-7. Bounded reads. File reads and searches are size-capped so a caller cannot
-   exhaust memory.
+7. Bounded reads. File reads and searches are size-capped (bytes and
+   characters) so a caller cannot exhaust memory; `read_file`/`search` report
+   the applied `limits`.
+8. Secret and runtime path exclusion. Common secret, runtime, dependency,
+   cache, and generated-output paths (`.env*`, token/secret/credential-like
+   filenames, key material, databases, logs, backups, `runtime/settings.json`,
+   `.git`, virtualenvs, `node_modules`, caches) are excluded from listing,
+   direct reads, and search traversal.
 
 ## Public/tunnel mode
 

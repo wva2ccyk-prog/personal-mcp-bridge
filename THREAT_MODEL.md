@@ -34,9 +34,16 @@
    explicit private-mode debug flag, never in public mode.
 
 5. Resource exhaustion.
-   Reads and searches are size- and match-bounded.
+   Reads and searches are size-, character-, and match-bounded.
 
-6. Malicious document content (when the optional `documents` extra is
+6. Secret file discovery.
+   Common secret, runtime, dependency, cache, and generated-output paths
+   (`.env*`, token/secret/credential-like filenames, key material, databases,
+   logs, backups, `runtime/settings.json`, `.git`, virtualenvs, `node_modules`,
+   caches) are excluded from listing, direct reads, and search traversal, so a
+   caller cannot enumerate or read them through any tool.
+
+7. Malicious document content (when the optional `documents` extra is
    installed).
    PDF/DOCX/PPTX/XLSX reads run third-party parser libraries (pypdf,
    python-docx, python-pptx, openpyxl) on file content, which extends the
