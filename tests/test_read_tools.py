@@ -145,7 +145,9 @@ def test_read_multiple_files_skips_secret_files(tmp_path: Path):
 
 def _client(registry) -> TestClient:
     app = create_app(registry)
-    return TestClient(app, client=("127.0.0.1", 12345))
+    # An explicit loopback base_url keeps the Host header realistic; the default
+    # "testserver" Host is refused by the rebinding guard.
+    return TestClient(app, client=("127.0.0.1", 12345), base_url="http://127.0.0.1:8787")
 
 
 def test_rest_read_and_search_obey_max_chars(tmp_path: Path, monkeypatch):

@@ -21,6 +21,14 @@
    server refuses to start without a strong one. `/call` is refused outright
    for forwarded/remote requests.
 
+1a. Hostile web page in the operator's own browser (DNS rebinding).
+   The dangerous case for a loopback service: the operator visits a page, and
+   its script points `fetch()` at the bridge. The browser supplies the loopback
+   connection, so peer-address checks see nothing wrong. Mitigated by requiring
+   a loopback or allowlisted `Host` and refusing any non-loopback, non-allowlisted
+   `Origin`. Browsers do not let scripts forge either header. A missing `Origin`
+   is accepted because non-browser clients omit it and no attack depends on it.
+
 2. Attacker trying path traversal or symlink escape.
    Paths are relative-only and validated; resolved paths must stay within the
    allowlisted root; symlinks are not followed out of the root.

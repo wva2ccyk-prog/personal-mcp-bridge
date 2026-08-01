@@ -2,6 +2,11 @@
 
 Exposure rules enforced here:
 
+- Every request is checked for DNS-rebinding shape before routing: the ``Host``
+  header must name this machine (or an allowlisted hostname), and a present
+  ``Origin`` must be loopback or allowlisted. The MCP HTTP transport requires
+  this; loopback binding alone does not stop a hostile web page from reaching
+  the bridge through the operator's browser.
 - Dedicated read-only endpoints (``/roots``, ``/files``, ``/read``,
   ``/read-range``, ``/tail``, ``/file-info``, ``/search``) and the read MCP
   endpoint (``POST /mcp``) are the only remote-reachable surface. They require a
@@ -24,8 +29,10 @@ import ipaddress
 import json
 import os
 from typing import Any
+from urllib.parse import urlsplit
 
 from starlette.applications import Starlette
+from starlette.middleware import Middleware
 from starlette.requests import Request
 from starlette.responses import JSONResponse, Response
 from starlette.routing import Route
@@ -35,12 +42,118 @@ from .config import load_settings
 from .fs_safety import PathSafetyError
 from .mcp import handle_json_rpc
 from .release_mode import (
+    LOOPBACK_HOSTNAMES,
+    allowed_hostnames,
+    allowed_origins,
     assert_release_mode_safe,
     persistent_token_query_auth_allowed,
     public_mode_enabled,
     startup_diagnostic,
 )
 from .roots import RootRegistry
+
+
+def _is_loopback_name(host: str) -> bool:
+    """True when ``host`` names this machine, by name or by numeric address."""
+    host = host.strip("[]").lower()
+    if host in LOOPBACK_HOSTNAMES:
+        return True
+    try:
+        return ipaddress.ip_address(host).is_loopback
+    except ValueError:
+        return False
+
+
+def _split_host_port(raw: str) -> str:
+    """Extract the hostname from a ``Host`` header value.
+
+    ``"example.com:8787"`` -> ``"example.com"``, ``"[::1]:8787"`` -> ``"::1"``,
+    ``"::1"`` -> ``"::1"``.
+
+    A plain ``rsplit(":", 1)`` would turn a bare IPv6 literal into ``":"`` and
+    silently refuse IPv6 loopback, so the bracket form is handled first and a
+    port is only stripped when exactly one colon is present.
+    """
+    raw = raw.strip()
+    if raw.startswith("["):
+        host, _, _ = raw.partition("]")
+        return host[1:]
+    if raw.count(":") == 1:
+        return raw.rsplit(":", 1)[0]
+    return raw
+
+
+def _host_is_acceptable(request: Request) -> bool:
+    """Whether the ``Host`` header names something this process should answer to.
+
+    Accepted when the hostname is loopback or explicitly allowlisted, in both
+    modes. Loopback stays acceptable in public mode because this process binds
+    loopback and tunnels commonly rewrite ``Host`` to it; the anti-rebinding
+    property is unaffected, since browsers forbid scripts from setting ``Host``.
+
+    A public deployment reached by its own hostname must list it in
+    ``BRIDGE_ALLOWED_HOSTS``.
+    """
+    raw = request.headers.get("host", "")
+    if not raw:
+        # HTTP/1.1 requires Host, so absence means a non-browser client.
+        # Tolerated privately; refused once the process may be exposed.
+        return not public_mode_enabled()
+    hostname = _split_host_port(raw).lower()
+    if hostname in allowed_hostnames():
+        return True
+    return _is_loopback_name(hostname)
+
+
+def _origin_is_acceptable(request: Request) -> bool:
+    """Whether a browser-supplied ``Origin`` may talk to this bridge.
+
+    Absent ``Origin`` passes: curl and most MCP clients send none, and a hostile
+    page cannot suppress the header, so refusing absence would break every
+    legitimate caller while blocking no attack. Token auth still applies.
+    """
+    origin = request.headers.get("origin")
+    if origin is None:
+        return True
+    origin = origin.strip().lower()
+    if origin == "null":
+        # Opaque origin: a file:// document or sandboxed iframe.
+        return False
+    if origin in allowed_origins():
+        return True
+    if public_mode_enabled():
+        return False
+    parts = urlsplit(origin)
+    if parts.scheme not in {"http", "https"} or not parts.hostname:
+        return False
+    return _is_loopback_name(parts.hostname)
+
+
+class OriginGuard:
+    """Refuse DNS-rebinding-shaped requests before routing or auth runs.
+
+    Implemented as middleware rather than a per-route check so that a route
+    added later cannot forget it. ``/health`` is covered too, since it reports
+    the exposure posture.
+    """
+
+    def __init__(self, app) -> None:
+        self.app = app
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive=receive)
+        if not _host_is_acceptable(request):
+            response = JSONResponse({"error": "host-not-allowed"}, status_code=403)
+            await response(scope, receive, send)
+            return
+        if not _origin_is_acceptable(request):
+            response = JSONResponse({"error": "origin-not-allowed"}, status_code=403)
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
 
 
 def _client_is_loopback(request: Request) -> bool:
@@ -393,4 +506,4 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
         Route("/call", call, methods=["POST"]),
         Route("/mcp", mcp_read, methods=["POST"]),
     ]
-    return Starlette(routes=routes)
+    return Starlette(routes=routes, middleware=[Middleware(OriginGuard)])

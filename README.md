@@ -118,6 +118,22 @@ the MCP connector after changing any of these, since some clients cache schemas.
 Compatibility aliases `BRIDGE_MAX_READ_CHARS`, `BRIDGE_MAX_READ_BYTES`, and
 `BRIDGE_MAX_FILE_BYTES` are still accepted for existing setups.
 
+## Browser access control
+
+Loopback binding is not a boundary on its own: a page you merely visit can aim a
+`fetch()` at `127.0.0.1`. So every request must carry a `Host` that names this
+machine, and any `Origin` present must be loopback or explicitly allowed.
+Requests that fail return `403` with `host-not-allowed` or `origin-not-allowed`.
+
+| Variable | Default | Purpose |
+| --- | --- | --- |
+| `BRIDGE_ALLOWED_ORIGINS` | (none) | Comma-separated exact origins, e.g. `https://app.example.com` |
+| `BRIDGE_ALLOWED_HOSTS` | (none) | Comma-separated hostnames, e.g. `bridge.example.com` |
+
+`curl` and most MCP clients send no `Origin`, and those requests are accepted;
+token auth still applies. If you reach the bridge by any name other than
+`localhost`, `127.0.0.1`, or `::1`, add it to `BRIDGE_ALLOWED_HOSTS`.
+
 ## Excluded paths
 
 The bridge skips common secret, runtime, generated-output, dependency, and cache

@@ -11,8 +11,15 @@ STRONG = "x" * 40
 
 def _client(registry, **headers):
     app = create_app(registry)
-    # Present a loopback peer so localhost-only checks behave as in production.
-    return TestClient(app, headers=headers, client=("127.0.0.1", 12345))
+    # Present a loopback peer *and* a loopback Host so localhost-only checks and
+    # the rebinding guard both behave as in production. TestClient would
+    # otherwise send "Host: testserver", which the Host allowlist refuses.
+    return TestClient(
+        app,
+        headers=headers,
+        client=("127.0.0.1", 12345),
+        base_url="http://127.0.0.1:8787",
+    )
 
 
 def test_public_mode_refuses_start_without_token(registry, monkeypatch):

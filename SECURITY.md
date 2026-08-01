@@ -27,6 +27,9 @@ The bridge enforces these properties:
 5. Localhost-only dispatch. The generic `/call` endpoint refuses any request
    that is forwarded (`X-Forwarded-For`/`Forwarded`) or from a non-loopback
    client. Remote callers can only reach the dedicated read-only endpoints.
+   Note: this check infers locality from headers, so a tunnel that neither sets
+   a forwarded header nor rewrites the peer address can still reach `/call`.
+   Treat it as defence in depth, not a boundary.
 6. No path leakage. Web-facing responses reference files as
    `alias/relative/path`. Absolute local paths are emitted only when
    `INCLUDE_LOCAL_PATHS=1` in private mode, and never in public mode.
@@ -38,6 +41,26 @@ The bridge enforces these properties:
    filenames, key material, databases, logs, backups, `runtime/settings.json`,
    `.git`, virtualenvs, `node_modules`, caches) are excluded from listing,
    direct reads, and search traversal.
+9. Anti-rebinding checks. Every request must carry a `Host` naming this machine
+   or listed in `BRIDGE_ALLOWED_HOSTS`, and any `Origin` present must be
+   loopback or listed in `BRIDGE_ALLOWED_ORIGINS`. A missing `Origin` is
+   accepted, since non-browser clients omit it and a hostile page cannot
+   suppress it. Refusals return `403` with `host-not-allowed` or
+   `origin-not-allowed`.
+
+## Browser-facing allowlists
+
+A page the operator merely visits can point a `fetch()` at `127.0.0.1`, so
+loopback binding alone is not a boundary. The bridge validates `Host` and
+`Origin` on every request, as the MCP HTTP transport requires.
+
+| Variable | Purpose |
+| --- | --- |
+| `BRIDGE_ALLOWED_ORIGINS` | Comma-separated exact origins, e.g. `https://app.example.com` |
+| `BRIDGE_ALLOWED_HOSTS` | Comma-separated hostnames, e.g. `bridge.example.com` |
+
+If you reach the bridge by any name other than `localhost`, `127.0.0.1`, or
+`::1`, add that name to `BRIDGE_ALLOWED_HOSTS` or requests will be refused.
 
 ## Public/tunnel mode
 

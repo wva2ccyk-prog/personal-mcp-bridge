@@ -38,5 +38,7 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "ALLOW_QUERY_TOKEN_AUTH",
         "INCLUDE_LOCAL_PATHS",
         "BRIDGE_ROOTS",
+        "BRIDGE_ALLOWED_ORIGINS",
+        "BRIDGE_ALLOWED_HOSTS",
     ):
         monkeypatch.delenv(name, raising=False)
