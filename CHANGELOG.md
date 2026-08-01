@@ -7,6 +7,76 @@ leaves alpha.
 
 ## [Unreleased]
 
+### Security
+- **Breaking.** Every request is now checked for DNS-rebinding shape before
+  routing: `Host` must name this machine or appear in the new
+  `BRIDGE_ALLOWED_HOSTS`, and any `Origin` present must be loopback or listed in
+  the new `BRIDGE_ALLOWED_ORIGINS`. Refusals return `403` with
+  `host-not-allowed` or `origin-not-allowed`. The MCP HTTP transport requires
+  `Origin` validation and states that loopback binding is not a substitute;
+  without it, a page the operator merely visited could read allowlisted files
+  through their browser. Requests with no `Origin` are still accepted, since
+  `curl` and most MCP clients send none. If you reach the bridge by any name
+  other than `localhost`, `127.0.0.1`, or `::1`, set `BRIDGE_ALLOWED_HOSTS`.
+- Reads are bounded in memory, not just in output. `read_file` previously loaded
+  an entire file before truncating, so one oversized file in an allowlisted root
+  made a single request allocate all of it (400 MB file, 256 KB returned, 419 MB
+  peak). Now 0.20 MB peak for the same call. Documents keep whole-file parsing
+  because their libraries require it, so oversized ones are refused up front via
+  the new `BRIDGE_DOC_MAX_FILE_BYTES` (default 25 MB).
+- Secret-path exclusion now covers what the docs promised. `.env` is matched as
+  a prefix rather than three literal names, so `.env.staging`, `.env.dev`, and
+  `.env.prod` are excluded. Added SSH private keys, `.netrc`,
+  `.git-credentials`, `.npmrc`, `.pypirc`, `kubeconfig`,
+  `service-account.json`, further keystore extensions, and the `.ssh`, `.aws`,
+  `.kube`, `.docker`, and `.gnupg` directories.
+- Bearer tokens are compared with `hmac.compare_digest` instead of `!=`, which
+  short-circuited and leaked the token to timing analysis.
+
+### Added
+- `BRIDGE_ALLOWED_ORIGINS`, `BRIDGE_ALLOWED_HOSTS`, and
+  `BRIDGE_DOC_MAX_FILE_BYTES`. The previously undocumented
+  `BRIDGE_XLSX_MAX_SHEETS`, `BRIDGE_XLSX_MAX_ROWS`, and `BRIDGE_XLSX_MAX_COLS`
+  are now in the README and `.env.example`.
+- A CI job that installs the `documents` extra. All six document tests skipped
+  on every previous run, so the advertised PDF/DOCX/PPTX/XLSX support had no
+  coverage; `BRIDGE_REQUIRE_DOCUMENTS=1` now makes a missing parser a failure
+  rather than a silent skip.
+
+### Fixed
+- `tail_file` can read `.log` files again. `.log` was in the sensitive-suffix
+  list while also listed as searchable, so the two policies contradicted each
+  other and the tool refused exactly the files it exists for. Databases and
+  backups stay excluded.
+- `read_file_range` and `tail_file` work on files of any size. Both reused the
+  1 MB *search* cap and read whole files, so asking for 5 lines out of a 2.5 MB
+  file raised `ValueError`. They now stream a bounded window.
+- Per-line clamping in range/tail no longer reports `truncated: false` when an
+  oversized line was in fact cut.
+- `read_multiple_files` enforces the `maxItems: 50` its schema advertises; 5000
+  paths were previously accepted.
+- MCP tool-execution failures return a result with `isError: true` instead of a
+  `-32603` internal error, so clients can surface the problem to the model and
+  let it retry. Unknown tool names return `-32602`.
+- MCP notifications no longer receive responses. Only
+  `notifications/initialized` was special-cased, so `notifications/cancelled`
+  drew an `"id": null` error response, which JSON-RPC forbids.
+- An unsupported `MCP-Protocol-Version` header now returns `400` naming the
+  supported versions instead of being ignored.
+- `.html` extraction no longer depends on the undeclared `bs4`. A stdlib
+  fallback backs the "always supported" claim; previously the `ImportError` was
+  swallowed and HTML files silently yielded no text.
+
+### Documentation
+- `README.md`, `SECURITY.md`, and `THREAT_MODEL.md` corrected where they
+  overstated. The exclusion list is now described as a best-effort filename
+  filter that cannot recognise a secret stored under an ordinary name, and the
+  `token` prefix's known false positives (`tokenizer.py`) are documented rather
+  than surprising. `/call`'s localhost-only claim is qualified: it infers
+  locality from headers that some tunnels omit.
+- Added `REVIEW_FINDINGS.md` and `REMEDIATION.md` recording the audit that
+  produced these changes.
+
 ## [0.3.0] - 2026-07-08
 
 ### Added

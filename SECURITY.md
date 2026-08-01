@@ -24,6 +24,8 @@ The bridge enforces these properties:
 4. No URL tokens in public mode. A persistent token passed via `?token=` is
    refused whenever public/tunnel mode is on, because URL tokens leak through
    logs, proxies, history, and referrers.
+   Tokens are compared with `hmac.compare_digest`, so a remote caller cannot
+   recover one by measuring response times.
 5. Localhost-only dispatch. The generic `/call` endpoint refuses any request
    that is forwarded (`X-Forwarded-For`/`Forwarded`) or from a non-loopback
    client. Remote callers can only reach the dedicated read-only endpoints.

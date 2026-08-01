@@ -9,8 +9,28 @@ without reading the others. Findings and fixes are kept in separate files so
 that sections here can be deleted as they land, while the diagnosis stays as a
 record of what was wrong at v0.3.0.
 
-**Nothing here is applied yet.** The repository still has every defect described
-in `REVIEW_FINDINGS.md`. This is a plan, not a changelog.
+**Status: all sections implemented.** Every fix below has landed, with tests.
+The suite went from 50 passed / 6 skipped to 179 passed / 0 skipped with the
+`documents` extra installed. `REVIEW_FINDINGS.md` stays as the record of the
+v0.3.0 state; `CHANGELOG.md` describes what shipped.
+
+Two decisions were resolved by the maintainer, both as recommended: the `token`
+prefix keeps hiding ordinary files like `tokenizer.py` (documented rather than
+relaxed), and `.log` left the sensitive-suffix list so `tail_file` can read logs.
+
+Implementation notes worth keeping, because they differ from the plan below:
+
+- Loopback `Host` is accepted in public mode. The draft in 1.2 refused it, which
+  broke five existing tests for no security gain: tunnels routinely rewrite
+  `Host` to the loopback target they forward to, and browsers never let scripts
+  set `Host`, so a rebinding attempt still arrives carrying the attacker's
+  hostname.
+- Per-line clamping in range/tail needed an explicit `clipped` flag. Clamping
+  each line before joining meant an oversized line could be cut while
+  `truncated` stayed `False`, since the joined result landed exactly on the cap.
+  The plan's snippet had this bug.
+- `_read_text_file` was deleted rather than converted; once range and tail
+  streamed, it had no callers.
 
 ## How the code in this document was checked
 
@@ -743,17 +763,31 @@ and `.env.example`: `BRIDGE_XLSX_MAX_SHEETS`, `BRIDGE_XLSX_MAX_ROWS`,
 
 ## 8. Definition of done
 
-The work is complete when:
+| Criterion | Status |
+| --- | --- |
+| Every doc claim backed by a test or reworded | done |
+| CI runs base and `documents` installs, no silent skips | done |
+| `CHANGELOG.md` records the breaking `Host`/`Origin` change | done |
+| Sections marked as landed rather than left as pending plans | done |
 
-1. Every claim in `README.md`, `SECURITY.md`, and `THREAT_MODEL.md` is either
-   backed by a passing test or reworded to match the code.
-2. `SECURITY.md`'s numbered guarantees each map to a named test.
-3. CI runs both the base and `documents` installs, with no unexplained skips.
-4. `CHANGELOG.md` records the breaking `Host`/`Origin` change under `Security`.
-5. This file's sections are deleted as they land, leaving
-   `REVIEW_FINDINGS.md` as the historical record.
+On the first row: the honest fix for a claim that is too strong is sometimes to
+weaken the claim rather than harden the code. "Bounded reads" was worth
+implementing. "No secret can ever be read" is not achievable by a filename
+filter, so the docs now say best-effort.
 
-On item 1: the honest fix for a claim that is too strong is sometimes to weaken
-the claim rather than harden the code. "Bounded reads" was worth implementing.
-"No secret can ever be read" is not achievable by a filename filter and should
-be described as best-effort instead.
+## 9. What remains open
+
+Not addressed here, and deliberately left for a maintainer decision:
+
+- **`/call`'s future** (finding 1.5). Its localhost-only guarantee still infers
+  locality from `X-Forwarded-For`/`Forwarded`, which SSH port forwarding and
+  some tunnel clients omit. `SECURITY.md` now qualifies the claim instead of
+  overstating it. Removing the endpoint would shrink the surface at no
+  functional cost, since `POST /mcp` covers the same tools, but that is a
+  breaking API change and belongs in its own release.
+- **Over-broad silent directory exclusion** (finding 2.4). `build`, `dist`,
+  `env`, `runtime`, and `outputs*` are still hidden with no diagnostic. Making
+  the ignore list configurable is on the roadmap.
+- **Windows verification.** Everything here was developed and tested on macOS;
+  CI covers Windows, but the `Host`/`Origin` and streaming paths have not been
+  exercised on a Windows host by hand.

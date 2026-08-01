@@ -31,6 +31,9 @@ from .roots import RootRegistry
 DEFAULT_MAX_READ_BYTES = 256 * 1024
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_MATCHES = 200
+#: Mirrors the ``maxItems`` in the ``read_multiple_files`` schema. Schemas are
+#: client-side hints, so the cap has to be enforced here as well.
+MAX_PATHS_PER_CALL = 50
 TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".cfg", ".log", ".py", ".js", ".ts", ".html", ".css",
@@ -350,6 +353,10 @@ class ReadOnlyBridge:
         Each file is read through :meth:`read_file`, so document formats stay
         citation-aware and the secret-path policy is enforced per file.
         """
+        if len(paths) > MAX_PATHS_PER_CALL:
+            raise ValueError(
+                f"At most {MAX_PATHS_PER_CALL} paths per call; got {len(paths)}."
+            )
         total_limit = _bounded_int(
             max_chars,
             default=self.read_max_chars,

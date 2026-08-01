@@ -17,6 +17,7 @@ Never raises: parsing failures degrade to ``[]``.
 import json
 import os
 import re
+from html.parser import HTMLParser
 from pathlib import Path
 from typing import Any, Dict, List
 
@@ -83,14 +84,56 @@ def _extract_text(path: Path) -> List[Block]:
         return []
 
 
+class _StdlibTextExtractor(HTMLParser):
+    """Collect visible text, skipping script/style and other non-content tags.
+
+    Used when BeautifulSoup is unavailable. ``.html`` is advertised as always
+    supported, and bs4 is not a declared dependency, so without this fallback
+    HTML files silently produced no text at all.
+    """
+
+    _SKIP = {"script", "style", "noscript", "svg", "canvas", "template"}
+
+    def __init__(self) -> None:
+        super().__init__(convert_charrefs=True)
+        self.parts: List[str] = []
+        self._depth = 0
+
+    def handle_starttag(self, tag: str, attrs) -> None:
+        if tag in self._SKIP:
+            self._depth += 1
+
+    def handle_endtag(self, tag: str) -> None:
+        if tag in self._SKIP and self._depth:
+            self._depth -= 1
+
+    def handle_data(self, data: str) -> None:
+        if not self._depth and data.strip():
+            self.parts.append(data.strip())
+
+
 def _extract_html(path: Path) -> List[Block]:
+    raw = ""
+    try:
+        raw = path.read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return []
     try:
         from bs4 import BeautifulSoup
-        raw = path.read_text(encoding="utf-8", errors="replace")
+
         soup = BeautifulSoup(raw, "html.parser")
         for tag in soup(["script", "style", "noscript", "svg", "canvas", "template"]):
             tag.decompose()
         return _split_on_blank(soup.get_text("\n"))
+    except ImportError:
+        pass
+    except Exception:
+        return []
+    try:
+        parser = _StdlibTextExtractor()
+        parser.feed(raw)
+        parser.close()
+        return _split_on_blank("\n".join(parser.parts))
     except Exception:
         return []
 

@@ -3,6 +3,17 @@
 Only read tools are exposed: ``list_roots``, ``list_files``, ``read_file``,
 ``read_file_range``, ``tail_file``, ``read_multiple_files``, ``get_file_info``,
 and ``search``. There is no write tool and no write dispatch anywhere here.
+
+Error routing follows the MCP spec, which separates two failure kinds:
+
+- The request could not be dispatched (unknown method, malformed params) ->
+  a JSON-RPC ``error``. The model never sees these.
+- The tool ran and failed (path outside a root, file missing) -> a normal
+  result carrying ``isError: true``, so the client can show the model what went
+  wrong and let it retry with corrected arguments.
+
+Returning execution failures as ``-32603`` internal errors, as this module used
+to, hides them from the model and misreports a caller mistake as a server bug.
 """
 
 from __future__ import annotations
@@ -13,6 +24,9 @@ from typing import Any
 from .bridge import ReadOnlyBridge, SearchResult
 
 PROTOCOL_VERSION = "2025-06-18"
+#: Protocol versions this server can speak. A client asking for anything else
+#: through the ``MCP-Protocol-Version`` header gets a 400 naming these.
+SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18",)
 SERVER_NAME = "personal-mcp-bridge"
 SERVER_VERSION = "0.3.0"
 
@@ -194,12 +208,26 @@ def _tool_result(payload: dict[str, Any]) -> dict[str, Any]:
     }
 
 
+def _tool_error(message: str) -> dict[str, Any]:
+    """A failed tool call, reported so the model can see and correct it.
+
+    Messages come from bridge exceptions, which reference files by
+    alias-relative ref, so this does not leak absolute local paths.
+    """
+    return {"content": [{"type": "text", "text": message}], "isError": True}
+
+
 def _json_rpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     return {
         "jsonrpc": "2.0",
         "id": request_id,
         "error": {"code": code, "message": message},
     }
+
+
+def tool_names() -> frozenset[str]:
+    """Names the dispatcher accepts. Read-only by construction."""
+    return frozenset(schema["name"] for schema in tool_schemas(1))
 
 
 def handle_json_rpc(
@@ -209,7 +237,10 @@ def handle_json_rpc(
     request_id = request.get("id")
     params = request.get("params") or {}
 
-    if method == "notifications/initialized":
+    # JSON-RPC forbids responding to a notification, and a notification is
+    # defined by having no id. Keying off the method prefix alone meant
+    # notifications/cancelled drew an "id": null error response.
+    if "id" not in request or str(method or "").startswith("notifications/"):
         return None
 
     try:
@@ -222,14 +253,22 @@ def handle_json_rpc(
         elif method == "tools/list":
             result = {"tools": tool_schemas(bridge.read_max_chars)}
         elif method == "tools/call":
-            name = params.get("name")
+            name = str(params.get("name"))
             args = params.get("arguments") or {}
             if not isinstance(args, dict):
                 return _json_rpc_error(request_id, -32602, "arguments must be an object")
-            result = _tool_result(_call_tool(bridge, str(name), args))
+            if name not in tool_names():
+                # Structurally undispatchable, so a protocol error rather than
+                # an execution failure.
+                return _json_rpc_error(request_id, -32602, f"unknown tool: {name}")
+            try:
+                result = _tool_result(_call_tool(bridge, name, args))
+            except Exception as exc:
+                # The tool ran and refused: report it to the model.
+                result = _tool_error(f"{type(exc).__name__}: {exc}")
         else:
             return _json_rpc_error(request_id, -32601, f"method not found: {method}")
-    except Exception as exc:
+    except Exception as exc:  # genuine server-side fault
         return _json_rpc_error(request_id, -32603, f"{type(exc).__name__}: {exc}")
 
     return {"jsonrpc": "2.0", "id": request_id, "result": result}

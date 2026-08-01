@@ -28,6 +28,7 @@ from __future__ import annotations
 import ipaddress
 import json
 import os
+from hmac import compare_digest
 from typing import Any
 from urllib.parse import urlsplit
 
@@ -40,7 +41,7 @@ from starlette.routing import Route
 from .bridge import ReadOnlyBridge, SearchResult
 from .config import load_settings
 from .fs_safety import PathSafetyError
-from .mcp import handle_json_rpc
+from .mcp import SUPPORTED_PROTOCOL_VERSIONS, handle_json_rpc
 from .release_mode import (
     LOOPBACK_HOSTNAMES,
     allowed_hostnames,
@@ -175,6 +176,17 @@ def _expected_token() -> str:
     return os.getenv("BRIDGE_TOKEN", "").strip()
 
 
+def _token_matches(provided: str | None, expected: str) -> bool:
+    """Constant-time token comparison.
+
+    ``!=`` on str short-circuits at the first differing byte, which leaks the
+    token to an attacker who can measure response times.
+    """
+    if not provided or not expected:
+        return False
+    return compare_digest(provided.encode("utf-8"), expected.encode("utf-8"))
+
+
 def _extract_token(request: Request) -> tuple[str | None, str]:
     """Return (token, source) where source is 'header' or 'query' or ''."""
     auth = request.headers.get("authorization", "")
@@ -202,13 +214,13 @@ def _authorized(request: Request) -> tuple[bool, str]:
     if public_mode_enabled():
         if not expected:
             return False, "server-misconfigured-no-token"
-        if token != expected:
+        if not _token_matches(token, expected):
             return False, "invalid-token"
         return True, "ok"
 
     # Private/local mode.
     if expected:
-        if token != expected:
+        if not _token_matches(token, expected):
             return False, "invalid-token"
         return True, "ok"
     if _client_is_loopback(request):
@@ -486,6 +498,23 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
         ok, reason = _authorized(request)
         if not ok:
             return JSONResponse({"error": reason}, status_code=403)
+        # A client that negotiated a version we cannot speak must be told so
+        # explicitly rather than silently answered in a different dialect.
+        requested = request.headers.get("mcp-protocol-version")
+        if requested and requested not in SUPPORTED_PROTOCOL_VERSIONS:
+            return JSONResponse(
+                {
+                    "error": {
+                        "code": -32022,
+                        "message": "Unsupported protocol version",
+                        "data": {
+                            "requested": requested,
+                            "supported": list(SUPPORTED_PROTOCOL_VERSIONS),
+                        },
+                    }
+                },
+                status_code=400,
+            )
         payload = await _json_body(request, settings.http_max_body_bytes)
         if isinstance(payload, JSONResponse):
             return payload

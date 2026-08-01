@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -153,3 +154,47 @@ def test_plain_text_read_and_search_unchanged(registry):
     assert "notes/welcome.md" in refs
     # Text-file matches carry no loc.
     assert all(m.loc is None for m in result.matches)
+
+
+# --------------------------------------------------------------------------- #
+# Always-available formats
+# --------------------------------------------------------------------------- #
+
+
+def test_html_extraction_needs_no_optional_dependency(tmp_path: Path):
+    """`.html` is advertised as always supported.
+
+    The only implementation used to be BeautifulSoup, which is not a declared
+    dependency, and the ImportError was swallowed, so HTML silently yielded
+    nothing. A stdlib fallback now backs the claim.
+    """
+    page = tmp_path / "report.html"
+    page.write_text(
+        "<html><head><style>body{color:red}</style></head>"
+        "<body><h1>Budget</h1><script>steal()</script>"
+        "<p>Q1 total is 42</p></body></html>",
+        "utf-8",
+    )
+    text = "\n".join(block["text"] for block in doc_parsers.extract_blocks(page))
+    assert "Budget" in text
+    assert "Q1 total is 42" in text
+    # Non-content tags must not leak into the extracted text.
+    assert "steal()" not in text
+    assert "color:red" not in text
+
+
+def test_html_is_reported_as_supported():
+    assert {".html", ".htm"} <= doc_parsers.supported_extensions()
+
+
+@pytest.mark.skipif(
+    not os.getenv("BRIDGE_REQUIRE_DOCUMENTS"),
+    reason="only enforced by the documents CI job",
+)
+def test_document_extras_are_installed():
+    """Guards against the document tests silently skipping in CI again.
+
+    All six used to skip on every run, so the advertised PDF/DOCX/PPTX/XLSX
+    support had no coverage at all.
+    """
+    assert {".pdf", ".docx", ".pptx", ".xlsx"} <= doc_parsers.supported_extensions()
