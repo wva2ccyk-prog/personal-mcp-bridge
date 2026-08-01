@@ -29,6 +29,11 @@ IGNORED_DIR_NAMES = {
     ".git",
     ".hg",
     ".svn",
+    ".ssh",
+    ".gnupg",
+    ".aws",
+    ".kube",
+    ".docker",
     "__pycache__",
     ".pytest_cache",
     ".mypy_cache",
@@ -51,13 +56,35 @@ IGNORED_DIR_NAMES = {
 }
 IGNORED_DIR_PREFIXES = ("agent_jobs", "outputs", "tmp_thread")
 SENSITIVE_FILE_NAMES = {
-    ".env",
-    ".env.local",
-    ".env.production",
     ".envrc",
     "settings.json",
+    ".netrc",
+    "_netrc",
+    ".git-credentials",
+    ".npmrc",
+    ".pypirc",
+    "kubeconfig",
+    "credentials",
+    "service-account.json",
 }
-SENSITIVE_FILE_PREFIXES = ("token", "secret", "secrets", "credential", "credentials")
+SENSITIVE_FILE_PREFIXES = (
+    # ``token`` also matches ordinary source files such as ``tokenizer.py``.
+    # Kept deliberately: this bridge should err toward hiding, and a false
+    # positive is a rename away, whereas a leaked token is not recoverable.
+    "token",
+    "secret",
+    "secrets",
+    "credential",
+    "credentials",
+    # A prefix, not the three literal names it used to be, so ``.env.staging``
+    # and friends are covered as the docs always claimed.
+    ".env",
+    # SSH private keys carry no extension, so suffix matching cannot see them.
+    "id_rsa",
+    "id_dsa",
+    "id_ecdsa",
+    "id_ed25519",
+)
 SENSITIVE_FILE_SUFFIXES = (
     ".pem",
     ".key",
@@ -71,10 +98,21 @@ SENSITIVE_FILE_SUFFIXES = (
     ".db",
     ".db-shm",
     ".db-wal",
-    ".log",
     ".bak",
     ".backup",
+    ".jks",
+    ".keystore",
+    ".ppk",
+    ".kdbx",
+    ".p8",
+    ".der",
+    ".csr",
 )
+# ``.log`` is deliberately absent. It was excluded here while also being listed
+# in ``bridge.TEXT_EXTS`` as searchable, so the two policies contradicted each
+# other and ``tail_file`` refused the very files it exists to read. A log inside
+# a directory the operator chose to allowlist is ordinary text. Bulk data stores
+# (``.db``, ``.sqlite*``) and backups stay excluded.
 
 
 def _is_within(base: Path, candidate: Path) -> bool:

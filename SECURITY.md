@@ -36,11 +36,19 @@ The bridge enforces these properties:
 7. Bounded reads. File reads and searches are size-capped (bytes and
    characters) so a caller cannot exhaust memory; `read_file`/`search` report
    the applied `limits`.
+   `read_file` reads only the bytes it will return, and `read_file_range` and
+   `tail_file` stream a bounded window, so peak memory does not scale with file
+   size. Documents are the exception: their parsers read whole files, so
+   oversized ones are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
 8. Secret and runtime path exclusion. Common secret, runtime, dependency,
-   cache, and generated-output paths (`.env*`, token/secret/credential-like
-   filenames, key material, databases, logs, backups, `runtime/settings.json`,
-   `.git`, virtualenvs, `node_modules`, caches) are excluded from listing,
-   direct reads, and search traversal.
+   cache, and generated-output paths are excluded from listing, direct reads,
+   and search traversal: every `.env*` variant, token/secret/credential-prefixed
+   names, SSH private keys, `.netrc`/`.git-credentials`/`.npmrc`/`.pypirc`/
+   `kubeconfig`, key material and keystores, databases, backups,
+   `runtime/settings.json`, `.git`, virtualenvs, `node_modules`, and caches.
+   This is a best-effort filter over filenames, not a guarantee: it cannot
+   recognise a secret stored under an ordinary name. `.log` files are readable
+   by design. See README for the full list and its known false positives.
 9. Anti-rebinding checks. Every request must carry a `Host` naming this machine
    or listed in `BRIDGE_ALLOWED_HOSTS`, and any `Origin` present must be
    loopback or listed in `BRIDGE_ALLOWED_ORIGINS`. A missing `Origin` is

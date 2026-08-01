@@ -11,6 +11,7 @@ the bridge is read-only by design.
 
 from __future__ import annotations
 
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -56,6 +57,21 @@ def _clamp_text(text: str, max_chars: int) -> tuple[str, bool]:
     if len(text) <= max_chars:
         return text, False
     return text[:max_chars], True
+
+
+def _read_bounded_bytes(path: Path, limit: int) -> tuple[bytes, bool]:
+    """Read at most ``limit`` bytes, reporting whether more remained.
+
+    Reads ``limit + 1`` so truncation is detected without a second syscall and
+    without ever holding more than the cap (plus one byte) in memory. Reading the
+    whole file first would let a single request against one oversized file
+    exhaust memory, however small the returned slice is.
+    """
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        return data[:limit], True
+    return data, False
 
 
 def _bounded_int(raw: object, *, default: int, minimum: int, maximum: int) -> int:
@@ -108,6 +124,7 @@ class ReadOnlyBridge:
             else (self.settings.max_matches or DEFAULT_MAX_MATCHES)
         )
         self.read_max_chars = self.settings.read_max_chars
+        self.doc_max_file_bytes = self.settings.doc_max_file_bytes
 
     def list_roots(self) -> dict:
         """List allowlisted roots as public aliases.
@@ -182,12 +199,21 @@ class ReadOnlyBridge:
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         ext = resolved.suffix.lower()
         if ext in DOCUMENT_EXTS and ext in doc_parsers.supported_extensions():
+            # Parser libraries read the whole file themselves, so the only
+            # available bound is to refuse an oversized document up front.
+            size = resolved.stat().st_size
+            if size > self.doc_max_file_bytes:
+                raise ValueError(
+                    f"Document exceeds the {self.doc_max_file_bytes} byte parse cap."
+                )
             data = self._render_document(resolved).encode("utf-8")
+            truncated = len(data) > self.max_read_bytes
+            if truncated:
+                data = data[: self.max_read_bytes]
         else:
-            data = resolved.read_bytes()
-        truncated = len(data) > self.max_read_bytes
-        if truncated:
-            data = data[: self.max_read_bytes]
+            data, truncated = _read_bounded_bytes(resolved, self.max_read_bytes)
+        # Cutting mid-sequence is safe: the decode below replaces the partial
+        # bytes with U+FFFD rather than raising.
         text = data.decode("utf-8", errors="replace")
         limit = _bounded_int(
             max_chars,
@@ -216,7 +242,13 @@ class ReadOnlyBridge:
         line_count: int = 120,
         max_chars: int | None = None,
     ) -> dict:
-        """Read a bounded line range from an allowlisted text file."""
+        """Read a bounded line range from an allowlisted text file.
+
+        The file is streamed one line at a time, so memory stays proportional to
+        the requested window rather than the file. Reading a slice of a large
+        file is the point of this tool, so it is not subject to the whole-file
+        cap that applies to search.
+        """
         resolved = self.registry.resolve(alias, rel_path)
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
@@ -229,19 +261,33 @@ class ReadOnlyBridge:
             minimum=1,
             maximum=self.read_max_chars,
         )
-        lines = self._read_text_file(resolved).splitlines(keepends=True)
         start_line = _bounded_int(start_line, default=1, minimum=1, maximum=1_000_000)
         line_count = _bounded_int(line_count, default=120, minimum=1, maximum=1000)
-        start_idx = start_line - 1
-        end_idx = min(len(lines), start_idx + line_count)
-        text, truncated = _clamp_text("".join(lines[start_idx:end_idx]), limit)
+        stop = start_line + line_count
+        collected: list[str] = []
+        used = 0
+        total = 0
+        clipped = False
+        with resolved.open("r", encoding="utf-8", errors="replace") as handle:
+            for idx, line in enumerate(handle, start=1):
+                total = idx
+                if start_line <= idx < stop and used < limit:
+                    # Clamp each line so one pathologically long line cannot
+                    # blow past the cap on its own.
+                    if len(line) > limit:
+                        clipped = True
+                    collected.append(line[:limit])
+                    used += len(line)
+        text, truncated = _clamp_text("".join(collected), limit)
         return {
             "ref": self.registry.public_ref(alias, rel),
             "start_line": start_line,
-            "end_line": end_idx,
-            "total_lines": len(lines),
+            "end_line": min(total, stop - 1),
+            "total_lines": total,
             "content": text,
-            "truncated": truncated,
+            # Per-line clipping is truncation too, even when the joined result
+            # happens to land exactly on the cap.
+            "truncated": truncated or clipped,
             "limits": {"max_chars": limit},
         }
 
@@ -253,7 +299,11 @@ class ReadOnlyBridge:
         last_lines: int = 120,
         max_chars: int | None = None,
     ) -> dict:
-        """Read the last ``last_lines`` lines from an allowlisted text file."""
+        """Read the last ``last_lines`` lines from an allowlisted text file.
+
+        Streams through the file keeping only a bounded window, so tailing a
+        large or growing file costs memory proportional to ``last_lines``.
+        """
         resolved = self.registry.resolve(alias, rel_path)
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
@@ -266,17 +316,24 @@ class ReadOnlyBridge:
             minimum=1,
             maximum=self.read_max_chars,
         )
-        lines = self._read_text_file(resolved).splitlines(keepends=True)
         last_lines = _bounded_int(last_lines, default=120, minimum=1, maximum=2000)
-        start_idx = max(0, len(lines) - last_lines)
-        text, truncated = _clamp_text("".join(lines[start_idx:]), limit)
+        window: deque[str] = deque(maxlen=last_lines)
+        total = 0
+        clipped = False
+        with resolved.open("r", encoding="utf-8", errors="replace") as handle:
+            for idx, line in enumerate(handle, start=1):
+                total = idx
+                if len(line) > limit:
+                    clipped = True
+                window.append(line[:limit])
+        text, truncated = _clamp_text("".join(window), limit)
         return {
             "ref": self.registry.public_ref(alias, rel),
-            "start_line": start_idx + 1,
-            "end_line": len(lines),
-            "total_lines": len(lines),
+            "start_line": max(0, total - len(window)) + 1,
+            "end_line": total,
+            "total_lines": total,
             "content": text,
-            "truncated": truncated,
+            "truncated": truncated or clipped,
             "limits": {"max_chars": limit},
         }
 
@@ -372,15 +429,6 @@ class ReadOnlyBridge:
             text = block.get("text", "") or ""
             parts.append(f"[{loc}] {text}" if loc else text)
         return "\n\n".join(parts)
-
-    def _read_text_file(self, path: Path) -> str:
-        data = path.read_bytes()
-        if len(data) > self.max_file_bytes:
-            raise ValueError(
-                f"File exceeds configured search/read helper cap of "
-                f"{self.max_file_bytes} bytes."
-            )
-        return data.decode("utf-8", errors="replace")
 
     def search(
         self,

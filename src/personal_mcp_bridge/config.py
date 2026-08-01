@@ -20,6 +20,9 @@ DEFAULT_READ_MAX_CHARS = 128_000
 DEFAULT_SEARCH_MAX_FILE_BYTES = 1_048_576
 DEFAULT_MAX_MATCHES = 200
 DEFAULT_HTTP_MAX_BODY_BYTES = 1_000_000
+#: Documents are parsed by third-party libraries that read the whole file, so
+#: oversized ones are refused before parsing rather than bounded during it.
+DEFAULT_DOC_MAX_FILE_BYTES = 25 * 1024 * 1024
 
 
 def _int_from_env(*names: str, default: int, minimum: int = 1) -> int:
@@ -41,6 +44,7 @@ class BridgeSettings:
     search_max_file_bytes: int = DEFAULT_SEARCH_MAX_FILE_BYTES
     max_matches: int = DEFAULT_MAX_MATCHES
     http_max_body_bytes: int = DEFAULT_HTTP_MAX_BODY_BYTES
+    doc_max_file_bytes: int = DEFAULT_DOC_MAX_FILE_BYTES
 
     def as_public_dict(self) -> dict[str, int]:
         return {
@@ -48,6 +52,7 @@ class BridgeSettings:
             "search_max_file_bytes": self.search_max_file_bytes,
             "max_matches": self.max_matches,
             "http_max_body_bytes": self.http_max_body_bytes,
+            "doc_max_file_bytes": self.doc_max_file_bytes,
         }
 
 
@@ -67,5 +72,8 @@ def load_settings() -> BridgeSettings:
         max_matches=_int_from_env("BRIDGE_MAX_MATCHES", default=DEFAULT_MAX_MATCHES),
         http_max_body_bytes=_int_from_env(
             "BRIDGE_HTTP_MAX_BODY_BYTES", default=DEFAULT_HTTP_MAX_BODY_BYTES
+        ),
+        doc_max_file_bytes=_int_from_env(
+            "BRIDGE_DOC_MAX_FILE_BYTES", default=DEFAULT_DOC_MAX_FILE_BYTES
         ),
     )

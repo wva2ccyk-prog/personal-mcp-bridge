@@ -114,9 +114,20 @@ the MCP connector after changing any of these, since some clients cache schemas.
 | `BRIDGE_SEARCH_MAX_FILE_BYTES` | `1048576` | Largest file searched/read by helpers that scan full files. |
 | `BRIDGE_MAX_MATCHES` | `200` | Maximum search matches before truncation. |
 | `BRIDGE_HTTP_MAX_BODY_BYTES` | `1000000` | Maximum accepted JSON request body size. |
+| `BRIDGE_DOC_MAX_FILE_BYTES` | `26214400` | Largest PDF/DOCX/PPTX/XLSX accepted for parsing. |
+| `BRIDGE_XLSX_MAX_SHEETS` | `20` | Sheets read per workbook. |
+| `BRIDGE_XLSX_MAX_ROWS` | `2000` | Rows read per sheet. |
+| `BRIDGE_XLSX_MAX_COLS` | `50` | Columns read per row. |
 
 Compatibility aliases `BRIDGE_MAX_READ_CHARS`, `BRIDGE_MAX_READ_BYTES`, and
 `BRIDGE_MAX_FILE_BYTES` are still accepted for existing setups.
+
+`read_file` streams only the bytes it will return, and `read_file_range` and
+`tail_file` stream a bounded window, so they work on files of any size and are
+not subject to `BRIDGE_SEARCH_MAX_FILE_BYTES`. That cap applies to `search`,
+which scans whole files. Documents are the exception: their parser libraries
+read the entire file, so anything above `BRIDGE_DOC_MAX_FILE_BYTES` is refused
+before parsing starts.
 
 ## Browser access control
 
@@ -138,11 +149,30 @@ token auth still applies. If you reach the bridge by any name other than
 
 The bridge skips common secret, runtime, generated-output, dependency, and cache
 paths during listing and search, and direct reads are refused for those paths.
-This includes `.env` and `.env.*`, token/secret/credential-like filenames, key
-material, database and log files, `runtime/settings.json`, `.git`, virtualenvs,
-`node_modules`, common caches, and generated output folders. Do not allowlist a
-directory if you would not be comfortable with an authorized client reading the
-ordinary text files inside it.
+This includes:
+
+- `.env` and any `.env.*` variant, plus `.envrc`
+- token/secret/credential-prefixed filenames
+- SSH private keys (`id_rsa`, `id_ed25519`, ...) and the `.ssh` directory
+- credential stores: `.netrc`, `.git-credentials`, `.npmrc`, `.pypirc`,
+  `kubeconfig`, `service-account.json`, and the `.aws`, `.kube`, `.docker`,
+  `.gnupg` directories
+- key material and keystores by extension: `.pem`, `.key`, `.crt`, `.p12`,
+  `.pfx`, `.jks`, `.keystore`, `.kdbx`, `.p8`, `.der`, `.csr`, `.ppk`, `.asc`,
+  `.gpg`
+- databases and backups: `.db`, `.sqlite`, `.sqlite3`, `.bak`, `.backup`
+- `runtime/settings.json`, `.git`, virtualenvs, `node_modules`, common caches,
+  and generated output folders
+
+Two things worth knowing about how the matching works. The prefix rules are
+blunt on purpose: a file named `tokenizer.py` or `tokens.css` is hidden because
+it starts with `token`. Renaming it or scoping the root more narrowly is the fix;
+the bridge prefers hiding a harmless file over exposing a credential. And `.log`
+files *are* readable, since tailing a log is a normal reason to use this bridge.
+
+This list is a safety net, not a guarantee. It cannot know what a secret looks
+like in your filesystem. Do not allowlist a directory if you would not be
+comfortable with an authorized client reading the ordinary text files inside it.
 
 ## Exposing it beyond localhost
 
