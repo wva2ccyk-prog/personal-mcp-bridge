@@ -16,6 +16,10 @@ matters more here than the alpha label suggests.
 Existing tests all pass (50 passed, 6 skipped). The failures below are cases the
 current suite does not cover.
 
+Fix instructions for everything below live in
+[REMEDIATION.md](REMEDIATION.md), with verified code and tests per finding. This
+file stays diagnosis-only so it remains an accurate record of the v0.3.0 state.
+
 ## Severity 1: documented guarantees that do not hold
 
 ### 1.1 No `Origin` validation (MCP spec violation)

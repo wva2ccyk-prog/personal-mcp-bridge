@@ -13,9 +13,10 @@ Status legend: `planned`, `exploring`, `done`.
 An external review at v0.3.0 tested the documented guarantees against the code
 and found several that do not hold, plus one mandatory MCP requirement that is
 absent. Details, reproductions, and suggested fixes are in
-[REVIEW_FINDINGS.md](REVIEW_FINDINGS.md). These come before other roadmap work,
-because they are the difference between the safety model as documented and the
-safety model as implemented.
+[REVIEW_FINDINGS.md](REVIEW_FINDINGS.md); step-by-step fix instructions, with
+verified code and tests, are in [REMEDIATION.md](REMEDIATION.md). These come
+before other roadmap work, because they are the difference between the safety
+model as documented and the safety model as implemented.
 
 - `planned` Validate `Origin` (and `Host`) on every request. The MCP
   `2025-06-18` transport spec requires this to prevent DNS rebinding, and
