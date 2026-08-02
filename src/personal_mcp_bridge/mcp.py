@@ -22,6 +22,7 @@ import json
 from typing import Any
 
 from .bridge import ReadOnlyBridge, SearchResult
+from .errors import classify_exception
 
 PROTOCOL_VERSION = "2025-06-18"
 #: Protocol versions this server can speak. A client asking for anything else
@@ -305,8 +306,9 @@ def _tool_result(payload: dict[str, Any]) -> dict[str, Any]:
 def _tool_error(message: str) -> dict[str, Any]:
     """A failed tool call, reported so the model can see and correct it.
 
-    Messages come from bridge exceptions, which reference files by
-    alias-relative ref, so this does not leak absolute local paths.
+    ``message`` is a stable public error code (see ``errors.KNOWN_CODES``);
+    the underlying exception detail goes to the server log, never to the
+    client, so an OS error cannot leak an absolute local path.
     """
     return {"content": [{"type": "text", "text": message}], "isError": True}
 
@@ -407,12 +409,13 @@ def handle_json_rpc(
             try:
                 result = _tool_result(_call_tool(bridge, name, args))
             except Exception as exc:
-                # The tool ran and refused: report it to the model.
-                result = _tool_error(f"{type(exc).__name__}: {exc}")
+                # The tool ran and refused: report the stable code to the
+                # model; unexpected detail goes to the server log.
+                result = _tool_error(classify_exception(exc).code)
         else:
             return _json_rpc_error(request_id, -32601, f"method not found: {method}")
     except Exception as exc:  # genuine server-side fault
-        return _json_rpc_error(request_id, -32603, f"{type(exc).__name__}: {exc}")
+        return _json_rpc_error(request_id, -32603, classify_exception(exc).code)
 
     return {"jsonrpc": "2.0", "id": request_id, "result": result}
 

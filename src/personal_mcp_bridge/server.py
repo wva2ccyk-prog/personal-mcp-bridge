@@ -40,8 +40,10 @@ from starlette.routing import Route
 
 from .bridge import ReadOnlyBridge, SearchResult
 from .config import load_settings
+from .errors import classify_exception
 from .fs_safety import PathSafetyError
 from .mcp import SUPPORTED_PROTOCOL_VERSIONS, handle_json_rpc
+from .rate_limit import RateLimiter, effective_rate_limit
 from .release_mode import (
     LOOPBACK_HOSTNAMES,
     allowed_hostnames,
@@ -157,6 +159,37 @@ class OriginGuard:
         await self.app(scope, receive, send)
 
 
+class RateLimitMiddleware:
+    """In-memory per-peer rate limiting for the whole HTTP surface.
+
+    Sits after OriginGuard (whose Host/Origin verdicts stay deterministic and
+    unrate-limited) and before routing, so authentication and body parsing are
+    protected. Keyed by the socket peer address only; ``X-Forwarded-For`` and
+    ``Forwarded`` are never trusted for rate-limit identity.
+    """
+
+    def __init__(self, app, limiter: RateLimiter) -> None:
+        self.app = app
+        self.limiter = limiter
+
+    async def __call__(self, scope, receive, send) -> None:
+        if scope["type"] != "http":
+            await self.app(scope, receive, send)
+            return
+        request = Request(scope, receive=receive)
+        peer = request.client.host if request.client is not None else "unknown"
+        allowed, retry_after = self.limiter.allow(peer)
+        if not allowed:
+            response = JSONResponse(
+                {"error": "rate-limited"},
+                status_code=429,
+                headers={"Retry-After": str(retry_after)},
+            )
+            await response(scope, receive, send)
+            return
+        await self.app(scope, receive, send)
+
+
 def _client_is_loopback(request: Request) -> bool:
     # A forwarded request never counts as loopback, regardless of socket peer.
     if request.headers.get("x-forwarded-for"):
@@ -256,15 +289,16 @@ def _search_payload(result: SearchResult) -> dict:
 
 
 def _handle_bridge_error(exc: Exception) -> JSONResponse:
-    if isinstance(exc, PathSafetyError):
-        return JSONResponse({"error": str(exc)}, status_code=403)
-    if isinstance(exc, PermissionError):
-        return JSONResponse({"error": str(exc)}, status_code=403)
-    if isinstance(exc, FileNotFoundError):
-        return JSONResponse({"error": str(exc)}, status_code=404)
-    if isinstance(exc, (IsADirectoryError, NotADirectoryError, ValueError)):
-        return JSONResponse({"error": str(exc)}, status_code=400)
-    return JSONResponse({"error": f"{type(exc).__name__}: {exc}"}, status_code=500)
+    """Map a failure to a stable public error code.
+
+    Known caller mistakes become documented codes (``path-excluded``,
+    ``file-not-found``, ``not-a-directory``, ``invalid-argument``,
+    ``permission-denied``, ``unknown-root``); anything unexpected is logged
+    with its traceback and reported as ``internal-error``, so an OS exception
+    can never leak an absolute local path to an HTTP caller.
+    """
+    err = classify_exception(exc)
+    return JSONResponse({"error": err.code}, status_code=err.status)
 
 
 async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | JSONResponse:
@@ -512,4 +546,14 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
         Route("/call", call, methods=["POST"]),
         Route("/mcp", mcp_read, methods=["POST"]),
     ]
-    return Starlette(routes=routes, middleware=[Middleware(OriginGuard)])
+    # Middleware order is deliberate: OriginGuard runs first so the Host/Origin
+    # verdict is deterministic and never rate-limited, then RateLimitMiddleware
+    # protects authentication and body parsing from floods. Routes (and auth
+    # inside them) run last.
+    middleware = [Middleware(OriginGuard)]
+    limit = effective_rate_limit(settings.rate_limit_per_minute, public_mode_enabled())
+    if limit > 0:
+        middleware.append(
+            Middleware(RateLimitMiddleware, limiter=RateLimiter(max_requests=limit))
+        )
+    return Starlette(routes=routes, middleware=middleware)

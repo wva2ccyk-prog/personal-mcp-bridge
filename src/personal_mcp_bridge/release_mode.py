@@ -129,6 +129,23 @@ def release_mode_problems() -> list[str]:
             "web-facing output must expose alias-relative refs only."
         )
 
+    rate = os.getenv("BRIDGE_RATE_LIMIT_PER_MINUTE", "").strip()
+    if rate == "0":
+        problems.append(
+            "BRIDGE_RATE_LIMIT_PER_MINUTE=0 must not be set in public/tunnel "
+            "mode; an exposed bridge must have a finite rate limit."
+        )
+    elif rate:
+        try:
+            if int(rate) < 0:
+                problems.append(
+                    "BRIDGE_RATE_LIMIT_PER_MINUTE must be a non-negative integer."
+                )
+        except ValueError:
+            problems.append(
+                "BRIDGE_RATE_LIMIT_PER_MINUTE must be a non-negative integer."
+            )
+
     return problems
 
 

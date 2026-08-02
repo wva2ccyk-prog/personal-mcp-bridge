@@ -30,6 +30,10 @@ from .fs_safety import PathSafetyError, ensure_resolved_within, normalize_relati
 _ALIAS_RE = re.compile(r"^[A-Za-z0-9_-]+$")
 
 
+class UnknownRootError(PathSafetyError):
+    """Raised when a request names a root alias that is not allowlisted."""
+
+
 @dataclass(frozen=True)
 class Root:
     alias: str
@@ -84,7 +88,7 @@ class RootRegistry:
 
     def root_path(self, alias: str) -> Path:
         if alias not in self._roots:
-            raise PathSafetyError(f"Unknown or non-allowlisted root: {alias!r}")
+            raise UnknownRootError(f"Unknown or non-allowlisted root: {alias!r}")
         return self._roots[alias]
 
     def resolve(self, alias: str, rel_path: object) -> Path:
