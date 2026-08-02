@@ -110,12 +110,30 @@ def test_request_without_id_is_treated_as_notification(registry):
     assert _rpc(bridge, "tools/list", include_id=False) is None
 
 
-def test_http_returns_204_for_notifications(registry):
-    client = TestClient(
-        create_app(registry), client=("127.0.0.1", 1), base_url="http://127.0.0.1:8787"
+def test_http_returns_202_with_empty_body_for_notifications(registry):
+    """Streamable HTTP transport: accepted notifications get 202, no body."""
+    client = _mcp_client(registry)
+    response = client.post(
+        "/mcp", json={"jsonrpc": "2.0", "method": "notifications/cancelled"}
     )
-    response = client.post("/mcp", json={"jsonrpc": "2.0", "method": "notifications/cancelled"})
-    assert response.status_code == 204
+    assert response.status_code == 202
+    assert response.content == b""
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"jsonrpc": "2.0", "method": "notifications/initialized"},
+        {"jsonrpc": "2.0", "method": "notifications/cancelled"},
+        {"jsonrpc": "2.0", "method": "notifications/progress"},
+        # A request without an id is a notification whatever the method.
+        {"jsonrpc": "2.0", "method": "tools/list"},
+    ],
+)
+def test_http_returns_202_for_every_notification_shape(registry, payload):
+    response = _mcp_client(registry).post("/mcp", json=payload)
+    assert response.status_code == 202
+    assert response.content == b""
 
 
 # --------------------------------------------------------------------------- #
@@ -176,10 +194,13 @@ def test_read_multiple_files_accepts_the_limit(registry):
     assert len(out["files"]) == 50
 
 
-def test_max_items_violation_is_an_execution_failure(registry):
+def test_max_items_violation_is_a_protocol_error(registry):
+    """maxItems: 50 is now enforced during argument validation, so 51 paths are
+    structurally undispatchable (-32602) rather than an execution failure."""
     bridge = ReadOnlyBridge(registry)
     response = _call(bridge, "read_multiple_files", {"root": "notes", "paths": ["a"] * 51})
-    assert response["result"]["isError"] is True
+    assert response["error"]["code"] == -32602
+    assert "at most 50" in response["error"]["message"]
 
 
 def test_tool_names_are_read_only(registry):

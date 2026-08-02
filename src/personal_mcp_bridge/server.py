@@ -426,67 +426,24 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
             return _handle_bridge_error(exc)
 
     def _dispatch_read(tool: str, args: dict[str, Any]) -> JSONResponse | None:
-        if tool == "list_roots":
-            return JSONResponse(bridge.list_roots())
-        if tool == "list_files":
-            return JSONResponse(
-                bridge.list_files(args.get("root", ""), args.get("path", "."))
-            )
-        if tool == "read_file":
-            return JSONResponse(
-                bridge.read_file(
-                    args.get("root", ""),
-                    args.get("path", ""),
-                    max_chars=args.get("max_chars"),
-                )
-            )
-        if tool == "read_file_range":
-            return JSONResponse(
-                bridge.read_file_range(
-                    args.get("root", ""),
-                    args.get("path", ""),
-                    start_line=args.get("start_line", 1),
-                    line_count=args.get("line_count", 120),
-                    max_chars=args.get("max_chars"),
-                )
-            )
-        if tool == "tail_file":
-            return JSONResponse(
-                bridge.tail_file(
-                    args.get("root", ""),
-                    args.get("path", ""),
-                    last_lines=args.get("last_lines", 120),
-                    max_chars=args.get("max_chars"),
-                )
-            )
-        if tool == "read_multiple_files":
-            paths = args.get("paths") or []
-            if isinstance(paths, str):
-                paths = [paths]
-            return JSONResponse(
-                bridge.read_multiple_files(
-                    args.get("root", ""),
-                    [str(path) for path in paths],
-                    max_chars_per_file=args.get("max_chars_per_file"),
-                    max_chars=args.get("max_chars"),
-                )
-            )
-        if tool == "get_file_info":
-            return JSONResponse(
-                bridge.get_file_info(args.get("root", ""), args.get("path", ""))
-            )
-        if tool == "search":
-            return JSONResponse(
-                _search_payload(
-                    bridge.search(
-                        args.get("root", ""),
-                        args.get("q", ""),
-                        case_sensitive=bool(args.get("case_sensitive", False)),
-                        max_chars=args.get("max_chars"),
-                    )
-                )
-            )
-        return None
+        """Dispatch a ``/call`` request through the same schema validation the
+        MCP surface uses, so both surfaces agree on what is a valid call."""
+        from .mcp import (
+            _call_tool,
+            apply_arguments_defaults,
+            tool_schema_by_name,
+            validate_tool_arguments,
+        )
+
+        schema = tool_schema_by_name(tool, bridge.read_max_chars)
+        if schema is None:
+            return None
+        input_schema = schema["inputSchema"]
+        problems = validate_tool_arguments(input_schema, args)
+        if problems:
+            raise ValueError("invalid-params: " + "; ".join(problems))
+        args = apply_arguments_defaults(input_schema, args)
+        return JSONResponse(_call_tool(bridge, tool, args))
 
     async def call(request: Request) -> JSONResponse:
         # Generic dispatch is localhost-only and never reachable remotely.
@@ -538,7 +495,9 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
             return payload
         response = handle_json_rpc(bridge, payload)
         if response is None:
-            return Response(status_code=204)
+            # Accepted MCP notification: 202 Accepted with no body, per the
+            # Streamable HTTP transport for the advertised protocol version.
+            return Response(status_code=202)
         return JSONResponse(response)
 
     routes = [

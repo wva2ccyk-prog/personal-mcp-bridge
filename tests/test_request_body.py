@@ -163,12 +163,11 @@ def test_json_parsing_is_not_attempted_after_limit_is_crossed(registry, monkeypa
 
 
 def test_empty_body_preserves_existing_behavior(registry):
-    """An empty body parsed as an empty object; with no ``id`` that is a
-    notification, so the server answers with no body and 204 (202 once the
-    notification status change lands)."""
+    """An empty body parses as an empty object; with no ``id`` that is a
+    notification, so the server answers with 202 and no body."""
     app = create_app(registry)
     status, body = asyncio.run(_post_asgi(app, [b""]))
-    assert status == 204
+    assert status == 202
     assert body == b""
 
 

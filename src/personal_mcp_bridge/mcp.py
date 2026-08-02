@@ -63,7 +63,10 @@ def tool_schemas(read_max_chars: int) -> list[dict[str, Any]]:
                 "type": "object",
                 "properties": {
                     "root": _string_schema("Root alias."),
-                    "path": _string_schema("POSIX-style relative directory path."),
+                    "path": {
+                        **_string_schema("POSIX-style relative directory path."),
+                        "default": ".",
+                    },
                 },
                 "required": ["root"],
                 "additionalProperties": False,
@@ -196,6 +199,97 @@ def _search_payload(result: SearchResult) -> dict[str, Any]:
     }
 
 
+def _valid_json_rpc_id(value: Any) -> bool:
+    """JSON-RPC ids may be strings, numbers, or null - never booleans.
+
+    ``bool`` is rejected even though it subclasses ``int``: JSON has no boolean
+    number type, and accepting it would silently coerce ``true`` into ``1``.
+    """
+    if value is None:
+        return True
+    if isinstance(value, bool):
+        return False
+    return isinstance(value, (str, int, float))
+
+
+def tool_schema_by_name(name: str, read_max_chars: int) -> dict[str, Any] | None:
+    """The input schema for one tool, or None for an unknown name."""
+    for schema in tool_schemas(read_max_chars):
+        if schema["name"] == name:
+            return schema
+    return None
+
+
+def _validate_value(prop: dict[str, Any], value: Any, path: str) -> list[str]:
+    """Validate one value against a JSON-schema-ish property description."""
+    problems: list[str] = []
+    prop_type = prop.get("type")
+    if prop_type == "string":
+        if not isinstance(value, str):
+            problems.append(f"{path} must be a string")
+    elif prop_type == "boolean":
+        if not isinstance(value, bool):
+            problems.append(f"{path} must be a boolean")
+    elif prop_type == "integer":
+        # bool is a subclass of int; a boolean must not be accepted as a number.
+        if isinstance(value, bool) or not isinstance(value, int):
+            problems.append(f"{path} must be an integer")
+        else:
+            if "minimum" in prop and value < prop["minimum"]:
+                problems.append(f"{path} must be >= {prop['minimum']}")
+            if "maximum" in prop and value > prop["maximum"]:
+                problems.append(f"{path} must be <= {prop['maximum']}")
+    elif prop_type == "array":
+        if not isinstance(value, list):
+            problems.append(f"{path} must be an array")
+        else:
+            items = prop.get("items") or {}
+            if "minItems" in prop and len(value) < prop["minItems"]:
+                problems.append(f"{path} must have at least {prop['minItems']} items")
+            if "maxItems" in prop and len(value) > prop["maxItems"]:
+                problems.append(f"{path} must have at most {prop['maxItems']} items")
+            for index, item in enumerate(value):
+                problems.extend(_validate_value(items, item, f"{path}[{index}]"))
+    elif prop_type == "object":
+        if not isinstance(value, dict):
+            problems.append(f"{path} must be an object")
+    return problems
+
+
+def validate_tool_arguments(
+    schema: dict[str, Any], args: dict[str, Any]
+) -> list[str]:
+    """Validate tool arguments against the advertised input schema.
+
+    Schemas are client-side hints, so the server re-checks them here: required
+    properties, unknown-property rejection, and exact types (a string must not
+    be accepted as a boolean, a boolean must not be accepted as an integer).
+    """
+    problems: list[str] = []
+    properties = schema.get("properties", {})
+    for required in schema.get("required", []):
+        if required not in args:
+            problems.append(f"missing required property: {required}")
+    for name, value in args.items():
+        prop = properties.get(name)
+        if prop is None:
+            problems.append(f"unknown property: {name}")
+            continue
+        problems.extend(_validate_value(prop, value, name))
+    return problems
+
+
+def apply_arguments_defaults(
+    schema: dict[str, Any], args: dict[str, Any]
+) -> dict[str, Any]:
+    """Fill the schema's declared defaults for properties absent from args."""
+    filled = dict(args)
+    for name, prop in schema.get("properties", {}).items():
+        if "default" in prop and name not in filled:
+            filled[name] = prop["default"]
+    return filled
+
+
 def _tool_result(payload: dict[str, Any]) -> dict[str, Any]:
     return {
         "content": [
@@ -233,15 +327,50 @@ def tool_names() -> frozenset[str]:
 def handle_json_rpc(
     bridge: ReadOnlyBridge, request: dict[str, Any]
 ) -> dict[str, Any] | None:
+    """Validate the JSON-RPC envelope, then dispatch.
+
+    Error routing follows the MCP spec:
+
+    - The request could not be dispatched (invalid envelope -> -32600, unknown
+      method -> -32601, malformed params or tool arguments -> -32602) is a
+      JSON-RPC ``error``. The model never sees these.
+    - The tool ran and failed (path outside a root, file missing) is a normal
+      result carrying ``isError: true``, so the client can show the model what
+      went wrong and let it retry with corrected arguments.
+    - A notification (no ``id``) never receives a response, even when its
+      envelope is malformed, because JSON-RPC forbids answering one.
+    """
+    if not isinstance(request, dict):
+        return _json_rpc_error(
+            None, -32600, "invalid-request: payload must be an object"
+        )
     method = request.get("method")
     request_id = request.get("id")
-    params = request.get("params") or {}
 
     # JSON-RPC forbids responding to a notification, and a notification is
     # defined by having no id. Keying off the method prefix alone meant
-    # notifications/cancelled drew an "id": null error response.
+    # notifications/cancelled drew an "id": null error response. The
+    # ``notifications/`` prefix is a MCP convention: those methods never
+    # expect a response either.
     if "id" not in request or str(method or "").startswith("notifications/"):
         return None
+
+    if "id" in request and not _valid_json_rpc_id(request_id):
+        return _json_rpc_error(None, -32600, "invalid-request: unsupported id type")
+    if request.get("jsonrpc") != "2.0":
+        return _json_rpc_error(
+            request_id, -32600, "invalid-request: jsonrpc must be '2.0'"
+        )
+    if not isinstance(method, str) or not method:
+        return _json_rpc_error(
+            request_id, -32600, "invalid-request: method must be a string"
+        )
+    params = request.get("params")
+    if params is not None and not isinstance(params, dict):
+        return _json_rpc_error(
+            request_id, -32602, "invalid-params: params must be an object"
+        )
+    params = params or {}
 
     try:
         if method == "initialize":
@@ -253,14 +382,28 @@ def handle_json_rpc(
         elif method == "tools/list":
             result = {"tools": tool_schemas(bridge.read_max_chars)}
         elif method == "tools/call":
-            name = str(params.get("name"))
-            args = params.get("arguments") or {}
+            name = params.get("name")
+            args = params.get("arguments")
+            if not isinstance(name, str) or not name:
+                return _json_rpc_error(
+                    request_id, -32602, "invalid-params: name must be a string"
+                )
             if not isinstance(args, dict):
-                return _json_rpc_error(request_id, -32602, "arguments must be an object")
-            if name not in tool_names():
+                return _json_rpc_error(
+                    request_id, -32602, "invalid-params: arguments must be an object"
+                )
+            schema = tool_schema_by_name(name, bridge.read_max_chars)
+            if schema is None:
                 # Structurally undispatchable, so a protocol error rather than
                 # an execution failure.
                 return _json_rpc_error(request_id, -32602, f"unknown tool: {name}")
+            input_schema = schema["inputSchema"]
+            problems = validate_tool_arguments(input_schema, args)
+            if problems:
+                return _json_rpc_error(
+                    request_id, -32602, "invalid-params: " + "; ".join(problems)
+                )
+            args = apply_arguments_defaults(input_schema, args)
             try:
                 result = _tool_result(_call_tool(bridge, name, args))
             except Exception as exc:
@@ -275,49 +418,52 @@ def handle_json_rpc(
 
 
 def _call_tool(bridge: ReadOnlyBridge, name: str, args: dict[str, Any]) -> dict[str, Any]:
+    """Dispatch one validated tool call.
+
+    ``args`` has already passed :func:`validate_tool_arguments` and
+    :func:`apply_arguments_defaults`, so no silent ``str()``/``int()``/``bool()``
+    coercion happens here: types and defaults come straight from the schema.
+    """
     if name == "list_roots":
         return bridge.list_roots()
     if name == "list_files":
-        return bridge.list_files(args.get("root", ""), args.get("path", "."))
+        return bridge.list_files(args["root"], args["path"])
     if name == "read_file":
         return bridge.read_file(
-            args.get("root", ""),
-            args.get("path", ""),
+            args["root"],
+            args["path"],
             max_chars=args.get("max_chars"),
         )
     if name == "read_file_range":
         return bridge.read_file_range(
-            args.get("root", ""),
-            args.get("path", ""),
-            start_line=args.get("start_line", 1),
-            line_count=args.get("line_count", 120),
+            args["root"],
+            args["path"],
+            start_line=args["start_line"],
+            line_count=args["line_count"],
             max_chars=args.get("max_chars"),
         )
     if name == "tail_file":
         return bridge.tail_file(
-            args.get("root", ""),
-            args.get("path", ""),
-            last_lines=args.get("last_lines", 120),
+            args["root"],
+            args["path"],
+            last_lines=args["last_lines"],
             max_chars=args.get("max_chars"),
         )
     if name == "read_multiple_files":
-        paths = args.get("paths") or []
-        if isinstance(paths, str):
-            paths = [paths]
         return bridge.read_multiple_files(
-            args.get("root", ""),
-            [str(path) for path in paths],
+            args["root"],
+            list(args["paths"]),
             max_chars_per_file=args.get("max_chars_per_file"),
             max_chars=args.get("max_chars"),
         )
     if name == "get_file_info":
-        return bridge.get_file_info(args.get("root", ""), args.get("path", ""))
+        return bridge.get_file_info(args["root"], args["path"])
     if name == "search":
         return _search_payload(
             bridge.search(
-                args.get("root", ""),
-                args.get("q", ""),
-                case_sensitive=bool(args.get("case_sensitive", False)),
+                args["root"],
+                args["q"],
+                case_sensitive=args["case_sensitive"],
                 max_chars=args.get("max_chars"),
             )
         )
