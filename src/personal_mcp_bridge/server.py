@@ -268,23 +268,41 @@ def _handle_bridge_error(exc: Exception) -> JSONResponse:
 
 
 async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | JSONResponse:
+    """Read and parse a JSON request body, bounded by ``max_body_bytes``.
+
+    ``Content-Length`` is not trusted as the only enforcement: when it is
+    absent, the body is consumed from ``request.stream()`` incrementally and
+    reading stops (with 413) as soon as more than ``max_body_bytes`` has been
+    received, so an attacker cannot stream an unbounded body into memory.
+    """
     raw_length = request.headers.get("content-length")
-    if raw_length:
+    if raw_length is not None and raw_length != "":
         try:
-            if int(raw_length) > max_body_bytes:
-                return JSONResponse(
-                    {"error": f"request body exceeds {max_body_bytes} bytes"},
-                    status_code=413,
-                )
+            declared = int(raw_length)
         except ValueError:
             return JSONResponse({"error": "invalid-content-length"}, status_code=400)
+        if declared < 0:
+            return JSONResponse({"error": "invalid-content-length"}, status_code=400)
+        if declared > max_body_bytes:
+            return JSONResponse(
+                {"error": f"request body exceeds {max_body_bytes} bytes"},
+                status_code=413,
+            )
 
-    body = await request.body()
-    if len(body) > max_body_bytes:
-        return JSONResponse(
-            {"error": f"request body exceeds {max_body_bytes} bytes"},
-            status_code=413,
-        )
+    chunks: list[bytes] = []
+    total = 0
+    async for chunk in request.stream():
+        if not chunk:
+            continue
+        if total + len(chunk) > max_body_bytes:
+            # Crossed the limit: refuse without decoding what was received.
+            return JSONResponse(
+                {"error": f"request body exceeds {max_body_bytes} bytes"},
+                status_code=413,
+            )
+        chunks.append(chunk)
+        total += len(chunk)
+    body = b"".join(chunks)
     try:
         payload = json.loads(body.decode("utf-8") if body else "{}")
     except (UnicodeDecodeError, json.JSONDecodeError):

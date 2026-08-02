@@ -27,6 +27,7 @@ from .fs_safety import (
 )
 from .release_mode import include_local_paths
 from .roots import RootRegistry
+from .text_stream import iter_streaming_lines
 
 DEFAULT_MAX_READ_BYTES = 256 * 1024
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
@@ -270,27 +271,41 @@ class ReadOnlyBridge:
         collected: list[str] = []
         used = 0
         total = 0
-        clipped = False
-        with resolved.open("r", encoding="utf-8", errors="replace") as handle:
-            for idx, line in enumerate(handle, start=1):
-                total = idx
-                if start_line <= idx < stop and used < limit:
-                    # Clamp each line so one pathologically long line cannot
-                    # blow past the cap on its own.
-                    if len(line) > limit:
-                        clipped = True
-                    collected.append(line[:limit])
-                    used += len(line)
-        text, truncated = _clamp_text("".join(collected), limit)
+        truncated = False
+        # The scanner reads fixed-size byte chunks and clips each logical line
+        # to ``limit`` characters, so neither a huge file nor a single
+        # no-newline line can force a large allocation here.
+        for line in iter_streaming_lines(resolved, max_line_chars=limit):
+            total += 1
+            if not (start_line <= total < stop):
+                continue
+            piece = line.text + ("" if line.clipped or not line.terminated else "\n")
+            if len(piece) > limit:
+                piece = piece[:limit]
+                truncated = True
+            if used + len(piece) > limit:
+                # The global output budget is exhausted: keep the part of this
+                # line that still fits, then stop accumulating.
+                room = limit - used
+                if room > 0:
+                    collected.append(piece[:room])
+                    used += room
+                truncated = True
+                continue
+            collected.append(piece)
+            used += len(piece)
+            if line.clipped:
+                truncated = True
+        text = "".join(collected)
         return {
             "ref": self.registry.public_ref(alias, rel),
             "start_line": start_line,
             "end_line": min(total, stop - 1),
             "total_lines": total,
             "content": text,
-            # Per-line clipping is truncation too, even when the joined result
-            # happens to land exactly on the cap.
-            "truncated": truncated or clipped,
+            # Per-line clipping and budget exhaustion are truncation too, even
+            # when the joined result happens to land exactly on the cap.
+            "truncated": truncated,
             "limits": {"max_chars": limit},
         }
 
@@ -320,23 +335,36 @@ class ReadOnlyBridge:
             maximum=self.read_max_chars,
         )
         last_lines = _bounded_int(last_lines, default=120, minimum=1, maximum=2000)
-        window: deque[str] = deque(maxlen=last_lines)
+        # One global output budget instead of ``last_lines x max_chars``: the
+        # window never retains more than ``limit`` characters total, so a tail
+        # request cannot balloon memory with the window size alone.
+        window: deque[tuple[str, int]] = deque(maxlen=last_lines)
+        used = 0
         total = 0
-        clipped = False
-        with resolved.open("r", encoding="utf-8", errors="replace") as handle:
-            for idx, line in enumerate(handle, start=1):
-                total = idx
-                if len(line) > limit:
-                    clipped = True
-                window.append(line[:limit])
-        text, truncated = _clamp_text("".join(window), limit)
+        truncated = False
+        for line in iter_streaming_lines(resolved, max_line_chars=limit):
+            total += 1
+            piece = line.text + ("" if line.clipped or not line.terminated else "\n")
+            if len(piece) > limit:
+                piece = piece[:limit]
+                truncated = True
+            while window and used + len(piece) > limit:
+                # Discard the earliest retained line to stay inside the budget.
+                _, dropped_len = window.popleft()
+                used -= dropped_len
+                truncated = True
+            window.append((piece, len(piece)))
+            used += len(piece)
+            if line.clipped:
+                truncated = True
+        content = "".join(piece for piece, _ in window)
         return {
             "ref": self.registry.public_ref(alias, rel),
             "start_line": max(0, total - len(window)) + 1,
             "end_line": total,
             "total_lines": total,
-            "content": text,
-            "truncated": truncated or clipped,
+            "content": content,
+            "truncated": truncated,
             "limits": {"max_chars": limit},
         }
 

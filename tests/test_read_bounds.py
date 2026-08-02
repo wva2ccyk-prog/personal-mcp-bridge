@@ -150,3 +150,178 @@ def test_oversized_document_is_refused_before_parsing(registry, sample_root: Pat
     bridge = ReadOnlyBridge(registry)
     with pytest.raises(ValueError, match="parse cap"):
         bridge.read_file("notes", "huge.xlsx")
+
+
+# --------------------------------------------------------------------------- #
+# Chunked streaming scanner: no-newline files, UTF-8 splits, CRLF, empty files
+# --------------------------------------------------------------------------- #
+
+
+def test_scanner_handles_utf8_split_across_chunks(tmp_path: Path):
+    """Every 3-byte char straddles the 2-byte chunk boundary."""
+    from personal_mcp_bridge.text_stream import iter_streaming_lines
+
+    path = tmp_path / "multi.txt"
+    path.write_bytes("한글한글".encode("utf-8"))
+    lines = list(iter_streaming_lines(path, max_line_chars=100, chunk_bytes=2))
+    assert [(l.text, l.clipped, l.terminated) for l in lines] == [
+        ("한글한글", False, False)
+    ]
+
+
+def test_scanner_preserves_replacement_char_for_invalid_utf8(tmp_path: Path):
+    """Invalid bytes must degrade to U+FFFD exactly like errors=\"replace\"."""
+    from personal_mcp_bridge.text_stream import iter_streaming_lines
+
+    path = tmp_path / "bad.txt"
+    path.write_bytes(b"abc\xffdef")
+    lines = list(iter_streaming_lines(path, max_line_chars=100, chunk_bytes=3))
+    assert lines[0].text == "abc\ufffddef"
+
+
+def test_scanner_clips_without_retaining_an_oversized_physical_line(tmp_path: Path):
+    from personal_mcp_bridge.text_stream import iter_streaming_lines
+
+    path = tmp_path / "oneline.txt"
+    path.write_bytes(b"z" * 100_000 + b"\nrest")
+    lines = list(iter_streaming_lines(path, max_line_chars=10))
+    assert lines[0].text == "z" * 10
+    assert lines[0].clipped is True
+    assert lines[0].terminated is True
+    assert lines[1].text == "rest"
+    assert lines[1].clipped is False
+
+
+def test_scanner_handles_crlf_and_empty_lines(tmp_path: Path):
+    from personal_mcp_bridge.text_stream import iter_streaming_lines
+
+    path = tmp_path / "crlf.txt"
+    path.write_bytes(b"a\r\n\r\nb\r\n")
+    lines = list(iter_streaming_lines(path, max_line_chars=100))
+    assert [(l.text, l.terminated) for l in lines] == [
+        ("a", True),
+        ("", True),
+        ("b", True),
+    ]
+
+
+def test_scanner_crlf_split_across_chunks(tmp_path: Path):
+    """A CRLF pair straddling a chunk boundary is still one terminator."""
+    from personal_mcp_bridge.text_stream import iter_streaming_lines
+
+    path = tmp_path / "split.txt"
+    path.write_bytes(b"ab\r\ncd")
+    lines = list(iter_streaming_lines(path, max_line_chars=100, chunk_bytes=3))
+    assert [(l.text, l.terminated) for l in lines] == [
+        ("ab", True),
+        ("cd", False),
+    ]
+
+
+def test_scanner_empty_file_yields_nothing(tmp_path: Path):
+    from personal_mcp_bridge.text_stream import iter_streaming_lines
+
+    path = tmp_path / "empty.txt"
+    path.write_bytes(b"")
+    assert list(iter_streaming_lines(path, max_line_chars=100)) == []
+
+
+def test_tail_memory_stays_bounded_for_no_newline_file(registry, sample_root: Path):
+    """The regression test: peak allocation must not scale with file size.
+
+    A 64 MB file with no newline at all is one physical line. The old
+    text-mode iteration materialised the whole line; the chunked scanner keeps
+    only the clipped prefix, so peak allocation stays far below the file size.
+    """
+    _sparse_file(sample_root / "flat.bin", 64 * ONE_MB)  # one giant line of NULs
+    bridge = ReadOnlyBridge(registry, max_read_bytes=128_000)
+    tracemalloc.start()
+    try:
+        out = bridge.tail_file("notes", "flat.bin", last_lines=5, max_chars=500)
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(out["content"]) == 500
+    assert out["truncated"] is True
+    assert out["total_lines"] == 1
+    assert peak < 2 * ONE_MB, f"peak allocation was {peak / 1e6:.1f} MB"
+
+
+def test_range_memory_stays_bounded_for_no_newline_file(registry, sample_root: Path):
+    _sparse_file(sample_root / "flat.bin", 32 * ONE_MB)
+    bridge = ReadOnlyBridge(registry)
+    tracemalloc.start()
+    try:
+        out = bridge.read_file_range(
+            "notes", "flat.bin", start_line=1, line_count=3, max_chars=500
+        )
+        _, peak = tracemalloc.get_traced_memory()
+    finally:
+        tracemalloc.stop()
+    assert len(out["content"]) == 500
+    assert out["truncated"] is True
+    assert peak < 2 * ONE_MB, f"peak allocation was {peak / 1e6:.1f} MB"
+
+
+def test_utf8_char_straddling_64k_chunk_decodes_correctly(registry, sample_root: Path):
+    """The default 64 KiB chunk cuts a 3-byte character in half."""
+    (sample_root / "straddle.txt").write_bytes(
+        b"a" * 65535 + "한".encode("utf-8") + b"\nrest"
+    )
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file_range("notes", "straddle.txt", start_line=1, line_count=5)
+    assert out["content"] == "a" * 65535 + "한\nrest"
+    assert out["total_lines"] == 2
+
+
+def test_range_and_tail_handle_crlf(registry, sample_root: Path):
+    (sample_root / "crlf.txt").write_bytes(b"one\r\ntwo\r\nthree")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file_range("notes", "crlf.txt", start_line=1, line_count=5)
+    assert out["content"] == "one\ntwo\nthree"
+    assert out["total_lines"] == 3
+    assert bridge.tail_file("notes", "crlf.txt", last_lines=2)["content"] == "two\nthree"
+
+
+def test_range_and_tail_of_empty_file(registry, sample_root: Path):
+    (sample_root / "empty.txt").write_text("", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file_range("notes", "empty.txt", start_line=1, line_count=5)
+    assert out["content"] == ""
+    assert out["total_lines"] == 0
+    assert out["truncated"] is False
+    tail = bridge.tail_file("notes", "empty.txt", last_lines=5)
+    assert tail["content"] == ""
+    assert tail["total_lines"] == 0
+
+
+def test_tail_enforces_one_global_budget_not_last_lines_times_max_chars(
+    registry, sample_root: Path
+):
+    """100 lines with a 100-char budget: the window keeps only the last lines
+    that fit (lines 87-100 = 99 chars) and marks the discarded earlier content
+    as truncated, instead of retaining ``last_lines x max_chars`` characters."""
+    (sample_root / "many.txt").write_text(
+        "".join(f"line{n}\n" for n in range(1, 101)), "utf-8"
+    )
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.tail_file("notes", "many.txt", last_lines=1000, max_chars=100)
+    assert out["content"] == "".join(f"line{n}\n" for n in range(87, 101))
+    assert len(out["content"]) <= 100
+    assert out["start_line"] == 87
+    assert out["truncated"] is True
+
+
+def test_range_budget_exhaustion_is_reported(registry, sample_root: Path):
+    (sample_root / "many.txt").write_text(
+        "".join(f"line{n}\n" for n in range(1, 11)), "utf-8"
+    )
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file_range(
+        "notes", "many.txt", start_line=1, line_count=100, max_chars=20
+    )
+    # The first line (6 chars) fits; the second pushes past the budget, so the
+    # output stops there and truncation is reported.
+    assert out["content"].startswith("line1\n")
+    assert out["truncated"] is True
+    assert len(out["content"]) <= 20
