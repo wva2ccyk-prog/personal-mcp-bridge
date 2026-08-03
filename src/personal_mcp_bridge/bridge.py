@@ -37,10 +37,11 @@ DEFAULT_MAX_MATCHES = 200
 #: Mirrors the ``maxItems`` in the ``read_multiple_files`` schema. Schemas are
 #: client-side hints, so the cap has to be enforced here as well.
 MAX_PATHS_PER_CALL = 50
-#: Per-item structural overhead (keys, separators, indices) charged against the
-#: ``read_multiple_files`` response budget so the advertised ``max_chars`` is a
-#: whole-response cap, not just a content cap.
-RESPONSE_ITEM_OVERHEAD = 64
+#: Conservative per-item allowance (keys, separators, indices) charged against
+#: the ``read_multiple_files`` aggregate string-field budget. This is a fixed
+#: estimate of Python Unicode characters, NOT the serialized JSON or HTTP
+#: response size; see :meth:`ReadOnlyBridge.read_multiple_files`.
+PAYLOAD_ITEM_ALLOWANCE = 64
 TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".cfg", ".log", ".py", ".js", ".ts", ".html", ".css",
@@ -422,17 +423,25 @@ class ReadOnlyBridge:
         max_chars_per_file: int | None = None,
         max_chars: int | None = None,
     ) -> dict:
-        """Read several files with per-file and total response caps.
+        """Read several files with per-file and aggregate string-field caps.
 
         Each file is read through :meth:`read_file`, so document formats stay
         citation-aware and the secret-path policy is enforced per file.
 
-        ``max_chars`` is a *response* budget: it counts every string field the
-        caller will receive (the requested path, the generated reference, the
-        error code, and the file content) plus a small per-item structural
-        overhead. Items are added only while the budget permits; once it is
-        exhausted the remaining caller-supplied paths are not emitted and a
-        top-level ``truncated`` flag is set.
+        ``max_chars`` (public API name, retained for compatibility) is an
+        **aggregate caller-visible payload-string budget**, not a serialized
+        JSON or HTTP response cap. It counts Python Unicode characters of the
+        caller-visible string fields - the requested ``path``, the generated
+        ``ref``, the ``error`` code, and the ``content`` - plus a fixed
+        conservative per-item allowance (:data:`PAYLOAD_ITEM_ALLOWANCE`) for
+        keys, separators, and indices. It deliberately does not attempt to
+        equal the byte-for-byte serialized response, which additionally
+        includes JSON syntax, escapes, and transport wrappers.
+
+        Items are added only while the budget permits; once it is exhausted
+        the remaining caller-supplied paths are not echoed and a top-level
+        ``truncated`` flag is set. The ``limits`` block reports
+        ``max_payload_chars``/``used_payload_chars``.
         """
         if len(paths) > MAX_PATHS_PER_CALL:
             raise ValueError(
@@ -453,8 +462,8 @@ class ReadOnlyBridge:
             path_str = str(raw)
             remaining = total_limit - used
             # A caller-controlled path alone can consume the budget; reserve
-            # room for the item's structural overhead before reading content.
-            if remaining < RESPONSE_ITEM_OVERHEAD + len(path_str):
+            # room for the item's allowance before reading content.
+            if remaining < PAYLOAD_ITEM_ALLOWANCE + len(path_str):
                 truncated = True
                 break
             try:
@@ -466,7 +475,7 @@ class ReadOnlyBridge:
                 # (which may embed an absolute path, an environment value, or a
                 # token) never reaches the caller inside the aggregate result.
                 code = classify_exception(exc).code
-                cost = RESPONSE_ITEM_OVERHEAD + len(path_str) + len(code)
+                cost = PAYLOAD_ITEM_ALLOWANCE + len(path_str) + len(code)
                 if used + cost > total_limit:
                     truncated = True
                     break
@@ -475,7 +484,7 @@ class ReadOnlyBridge:
                 continue
             text = data["content"]
             ref = data["ref"]
-            cost = RESPONSE_ITEM_OVERHEAD + len(path_str) + len(ref) + len(text)
+            cost = PAYLOAD_ITEM_ALLOWANCE + len(path_str) + len(ref) + len(text)
             if used + cost > total_limit:
                 truncated = True
                 break
@@ -493,8 +502,8 @@ class ReadOnlyBridge:
             "files": results,
             "truncated": truncated or used >= total_limit,
             "limits": {
-                "max_chars": total_limit,
-                "used_chars": used,
+                "max_payload_chars": total_limit,
+                "used_payload_chars": used,
             },
         }
 

@@ -7,7 +7,7 @@ from pathlib import Path
 import pytest
 from starlette.testclient import TestClient
 
-from personal_mcp_bridge.bridge import ReadOnlyBridge
+from personal_mcp_bridge.bridge import PAYLOAD_ITEM_ALLOWANCE, ReadOnlyBridge
 from personal_mcp_bridge.fs_safety import PathSafetyError
 from personal_mcp_bridge.roots import RootRegistry
 from personal_mcp_bridge.server import create_app
@@ -187,26 +187,36 @@ def test_read_multiple_files_skips_secret_files(tmp_path: Path):
 # --------------------------------------------------------------------------- #
 
 
-def test_read_multiple_files_budget_counts_paths_and_metadata(registry, sample_root: Path):
-    """Path and ref strings count against max_chars, not just file content."""
+def test_read_multiple_files_payload_budget_counts_caller_visible_fields(
+    registry, sample_root: Path
+):
+    """max_chars is an aggregate string-field budget: used_payload_chars equals
+    the sum of the path, ref, and content strings plus the item allowance - all
+    Python characters, not a serialized JSON size."""
     (sample_root / "a.txt").write_text("hello world\n", "utf-8")
     bridge = ReadOnlyBridge(registry)
-    out = bridge.read_multiple_files("notes", ["a.txt"], max_chars=100)
+    out = bridge.read_multiple_files("notes", ["a.txt"], max_chars=1000)
     item = out["files"][0]
     assert item["ok"] is True
-    # used_chars covers path + ref + content + overhead, so it exceeds the
-    # raw content length.
-    assert out["limits"]["used_chars"] > len(item["content"])
+    expected = (
+        PAYLOAD_ITEM_ALLOWANCE
+        + len("a.txt")
+        + len("notes/a.txt")
+        + len(item["content"])
+    )
+    assert out["limits"]["used_payload_chars"] == expected
+    assert out["limits"]["max_payload_chars"] == 1000
+    assert out["limits"]["used_payload_chars"] <= out["limits"]["max_payload_chars"]
 
 
 def test_read_multiple_files_stops_when_budget_exhausted(registry, sample_root: Path):
-    """Once the budget is exhausted, no further caller-supplied paths are
-    emitted and a top-level truncated flag is set."""
+    """Once the string-field budget is exhausted, no further caller-supplied
+    paths are emitted and a top-level truncated flag is set."""
     for n in range(10):
         (sample_root / f"f{n}.txt").write_text("x" * 20 + "\n", "utf-8")
     bridge = ReadOnlyBridge(registry)
-    # A tiny budget fits only the first item (roughly 64 overhead + path 5 +
-    # ref ~14 + content 1) before it is exhausted.
+    # A tiny budget fits only the first item (64 allowance + path 5 +
+    # ref ~11 + content 1) before it is exhausted.
     out = bridge.read_multiple_files(
         "notes", [f"f{n}.txt" for n in range(10)], max_chars=120
     )
@@ -227,25 +237,23 @@ def test_read_multiple_files_exhaustion_before_first_content(
     assert out["truncated"] is True
 
 
-def test_read_multiple_files_failure_codes_fit_the_budget(registry, sample_root: Path):
-    """A same-suffix item is charged at least its overhead + path + error code,
-    so a chain of failures cannot blow past the cap either."""
-    for n in range(20):
-        (sample_root / f"m{n}.md").write_text("x\n", "utf-8")
+def test_read_multiple_files_failure_codes_fit_the_budget(
+    registry, sample_root: Path
+):
+    """Each failed item is charged allowance + path + error code; a chain of
+    failures cannot blow past the cap either."""
     missing = [f"missing{n}.md" for n in range(20)]
     bridge = ReadOnlyBridge(registry)
     out = bridge.read_multiple_files("notes", missing, max_chars=600)
     assert out["truncated"] is True
     assert len(out["files"]) < 20
-    seen = 0
+    used = 0
     for item in out["files"]:
         assert item["ok"] is False
         assert item["error"] == "file-not-found"
-        seen += 1
-    # The serialized response stays within the budget's meaning: items' charge
-    # (overhead + path + code) fits in max_chars.
-    total_charged = len(str(out["files"]))
-    assert total_charged < 600 + len(str(out["files"]))
+        used += PAYLOAD_ITEM_ALLOWANCE + len(item["path"]) + len(item["error"])
+    assert used == out["limits"]["used_payload_chars"]
+    assert used <= out["limits"]["max_payload_chars"]
 
 
 def test_read_multiple_files_mixture_respects_budget(registry, sample_root: Path):
@@ -261,8 +269,97 @@ def test_read_multiple_files_mixture_respects_budget(registry, sample_root: Path
     ok = [i for i in out["files"] if i["ok"]]
     failed = [i for i in out["files"] if not i["ok"]]
     assert ok and failed
-    # The returned items are the first ones that fit; nothing past the budget.
-    assert out["limits"]["used_chars"] <= 420
+    assert out["limits"]["used_payload_chars"] <= out["limits"]["max_payload_chars"]
+
+
+def test_read_multiple_files_exact_boundary_fits(registry, sample_root: Path):
+    """An item whose whole charge lands exactly on the budget is emitted."""
+    (sample_root / "a.txt").write_text("x\n", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    cost = (
+        PAYLOAD_ITEM_ALLOWANCE
+        + len("a.txt")
+        + len("notes/a.txt")
+        + len("x\n")
+    )
+    out = bridge.read_multiple_files("notes", ["a.txt"], max_chars=cost)
+    assert len(out["files"]) == 1
+    assert out["limits"]["used_payload_chars"] == cost
+
+
+def test_read_multiple_files_one_character_over_boundary_drops_item(
+    registry, sample_root: Path
+):
+    (sample_root / "a.txt").write_text("x\n", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    cost = (
+        PAYLOAD_ITEM_ALLOWANCE
+        + len("a.txt")
+        + len("notes/a.txt")
+        + len("x\n")
+    )
+    out = bridge.read_multiple_files("notes", ["a.txt"], max_chars=cost - 1)
+    assert out["files"] == []
+    assert out["truncated"] is True
+
+
+def test_read_multiple_files_counts_quotes_and_control_chars(
+    registry, sample_root: Path
+):
+    """Quotes, backslashes, and newlines inside content are counted as ordinary
+    Python characters of the content field (not JSON-escaped length)."""
+    (sample_root / "q.txt").write_text('say "hi"\\nline\n', "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("notes", ["q.txt"], max_chars=1000)
+    item = out["files"][0]
+    expected = (
+        PAYLOAD_ITEM_ALLOWANCE
+        + len("q.txt")
+        + len("notes/q.txt")
+        + len(item["content"])
+    )
+    assert out["limits"]["used_payload_chars"] == expected
+
+
+@pytest.mark.parametrize(
+    ("text", "label"),
+    [
+        ("한글 내용\n", "korean"),
+        ("café 😀 emoji\n", "emoji"),
+        ("", "empty-content"),
+    ],
+)
+def test_read_multiple_files_unicode_counts_as_python_characters(
+    registry, sample_root: Path, text, label
+):
+    """Unicode is counted as Python characters (the API is named max_chars)."""
+    (sample_root / f"{label}.txt").write_text(text, "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("notes", [f"{label}.txt"], max_chars=1000)
+    item = out["files"][0]
+    assert item["ok"] is True
+    expected = (
+        PAYLOAD_ITEM_ALLOWANCE
+        + len(f"{label}.txt")
+        + len(f"notes/{label}.txt")
+        + len(item["content"])
+    )
+    assert out["limits"]["used_payload_chars"] == expected
+
+
+def test_read_multiple_files_fifty_long_paths_respect_budget(
+    registry, sample_root: Path
+):
+    """50 long-but-valid paths: the aggregate budget stops emission before the
+    whole caller-supplied path list is echoed."""
+    paths = ["d" * 200 + f"{n}.txt" for n in range(50)]
+    for p in paths:
+        (sample_root / p).write_text("x\n", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("notes", paths, max_chars=1500)
+    assert out["truncated"] is True
+    assert 0 < len(out["files"]) < 50
+    assert out["limits"]["used_payload_chars"] <= 1500
 
 # --------------------------------------------------------------------------- #
 # HTTP + MCP surface
@@ -297,6 +394,107 @@ def test_rest_read_and_search_obey_max_chars(tmp_path: Path, monkeypatch):
     )
     assert search.status_code == 200
     assert search.json()["limits"]["max_chars"] == 12
+
+def test_rest_new_read_endpoints(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    (tmp_path / "note.md").write_text("l1\nl2\nl3\n", "utf-8")
+    client = _client(RootRegistry({"work": tmp_path}))
+    headers = {"Authorization": "Bearer reader-token"}
+
+    files = client.get("/files?root=work&path=.", headers=headers)
+    assert files.status_code == 200
+    assert "note.md" in {item["name"] for item in files.json()["files"]}
+
+    info = client.get("/file-info?root=work&path=note.md", headers=headers)
+    assert info.status_code == 200
+    assert info.json()["is_file"] is True
+
+    tail = client.get("/tail?root=work&path=note.md&last_lines=1", headers=headers)
+    assert tail.status_code == 200
+    assert tail.json()["content"].replace("\r\n", "\n") == "l3\n"
+
+
+def test_http_max_chars_is_strictly_validated_on_every_endpoint(
+    tmp_path: Path, monkeypatch
+):
+    """MCP, /call, and dedicated HTTP endpoints must agree on max_chars bounds:
+    omitted/valid values succeed, explicit out-of-range values are refused with
+    invalid-argument instead of being silently clamped."""
+    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
+    monkeypatch.setenv("BRIDGE_READ_MAX_CHARS", "50")
+    (tmp_path / "note.md").write_text("hello world\n", "utf-8")
+    client = _client(RootRegistry({"work": tmp_path}))
+    headers = {"Authorization": "Bearer reader-token"}
+    paths = [
+        ("/read", {"root": "work", "path": "note.md"}),
+        ("/read-range", {"root": "work", "path": "note.md"}),
+        ("/tail", {"root": "work", "path": "note.md"}),
+        ("/search", {"root": "work", "q": "hello"}),
+    ]
+
+    # Omitted and valid boundary values succeed.
+    for endpoint, params in paths:
+        assert client.get(endpoint, params=params, headers=headers).status_code == 200
+        assert (
+            client.get(endpoint, params={**params, "max_chars": "1"}, headers=headers).status_code
+            == 200
+        )
+        assert (
+            client.get(
+                endpoint, params={**params, "max_chars": "50"}, headers=headers
+            ).status_code
+            == 200
+        )
+
+    # Explicit invalid values are refused: 400 invalid-argument, never clamped.
+    for endpoint, params in paths:
+        for bad in ("0", "-1", "51", "999999999999", "abc", "1.5"):
+            response = client.get(
+                endpoint, params={**params, "max_chars": bad}, headers=headers
+            )
+            assert response.status_code == 400, (endpoint, bad)
+            assert response.json() == {"error": "invalid-argument"}, (endpoint, bad)
+
+
+def test_mcp_call_and_http_agree_on_max_chars_bounds(
+    tmp_path: Path, monkeypatch
+):
+    """The same out-of-range max_chars is refused by MCP, /call, and HTTP."""
+    from personal_mcp_bridge.mcp import handle_json_rpc
+
+    monkeypatch.setenv("BRIDGE_READ_MAX_CHARS", "50")
+    registry = RootRegistry({"work": tmp_path})
+    (tmp_path / "note.md").write_text("hello\n", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    client = _client(registry)
+
+    assert client.get(
+        "/read", params={"root": "work", "path": "note.md", "max_chars": "51"}
+    ).status_code == 400
+
+    rpc = handle_json_rpc(
+        bridge,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {
+                "name": "read_file",
+                "arguments": {"root": "work", "path": "note.md", "max_chars": 51},
+            },
+        },
+    )
+    assert rpc["error"]["code"] == -32602
+
+    call = _client(registry).post(
+        "/call",
+        json={
+            "tool": "read_file",
+            "args": {"root": "work", "path": "note.md", "max_chars": 51},
+        },
+    )
+    assert call.status_code == 400
+    assert call.json()["error"] == "invalid-argument"
 
 
 def test_rest_new_read_endpoints(tmp_path: Path, monkeypatch):

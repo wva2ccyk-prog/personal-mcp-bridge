@@ -276,28 +276,46 @@ def _query_int(request: Request, name: str) -> int | None:
         raise ValueError(f"{name} must be an integer")
 
 
+def _query_optional_bounded_int(
+    request: Request,
+    name: str,
+    *,
+    minimum: int,
+    maximum: int,
+) -> int | None:
+    """Parse an optional integer query parameter and enforce its bounds.
+
+    Returns ``None`` when the parameter is omitted (so the server default
+    applies). An explicit out-of-range or non-integer value raises
+    ``ValueError`` (mapped to 400 invalid-argument) instead of being silently
+    clamped, matching the MCP schema validation so a client sees the same
+    refusal on every surface.
+    """
+    raw = request.query_params.get(name)
+    if raw is None or raw == "":
+        return None
+    try:
+        value = int(raw)
+    except ValueError:
+        raise ValueError(f"{name} must be an integer")
+    if not minimum <= value <= maximum:
+        raise ValueError(f"{name} must be between {minimum} and {maximum}")
+    return value
+
+
 def _query_bounded_int(
     request: Request, name: str, default: int, minimum: int, maximum: int
 ) -> int:
-    """Parse one integer query parameter and enforce its documented bounds.
+    """Parse one integer query parameter with a default and enforce bounds.
 
     Out-of-range values raise ``ValueError`` (mapped to 400 invalid-argument)
     instead of being silently clamped, matching the MCP schema validation so a
     client sees the same refusal on every surface.
     """
-    raw = request.query_params.get(name)
-    if raw is None or raw == "":
-        value = default
-    else:
-        try:
-            value = int(raw)
-        except ValueError:
-            raise ValueError(f"{name} must be an integer")
-        if not (minimum <= value <= maximum):
-            raise ValueError(
-                f"{name} must be between {minimum} and {maximum}"
-            )
-    return value
+    value = _query_optional_bounded_int(
+        request, name, minimum=minimum, maximum=maximum
+    )
+    return default if value is None else value
 
 
 def _search_payload(result: SearchResult) -> dict:
@@ -473,7 +491,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                 bridge.read_file(
                     request.query_params.get("root", ""),
                     request.query_params.get("path", ""),
-                    max_chars=_query_int(request, "max_chars"),
+                    max_chars=_query_optional_bounded_int(
+                        request,
+                        "max_chars",
+                        minimum=1,
+                        maximum=settings.read_max_chars,
+                    ),
                 )
             )
         except Exception as exc:
@@ -494,7 +517,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                     line_count=_query_bounded_int(
                         request, "line_count", 120, 1, 1000
                     ),
-                    max_chars=_query_int(request, "max_chars"),
+                    max_chars=_query_optional_bounded_int(
+                        request,
+                        "max_chars",
+                        minimum=1,
+                        maximum=settings.read_max_chars,
+                    ),
                 )
             )
         except Exception as exc:
@@ -512,7 +540,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                     last_lines=_query_bounded_int(
                         request, "last_lines", 120, 1, 2000
                     ),
-                    max_chars=_query_int(request, "max_chars"),
+                    max_chars=_query_optional_bounded_int(
+                        request,
+                        "max_chars",
+                        minimum=1,
+                        maximum=settings.read_max_chars,
+                    ),
                 )
             )
         except Exception as exc:
@@ -542,7 +575,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                 request.query_params.get("q", ""),
                 case_sensitive=request.query_params.get("case_sensitive", "").lower()
                 in {"1", "true", "yes", "on"},
-                max_chars=_query_int(request, "max_chars"),
+                max_chars=_query_optional_bounded_int(
+                    request,
+                    "max_chars",
+                    minimum=1,
+                    maximum=settings.read_max_chars,
+                ),
             )
             return JSONResponse(_search_payload(result))
         except Exception as exc:
