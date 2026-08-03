@@ -265,6 +265,15 @@ def test_range_memory_stays_bounded_for_no_newline_file(registry, sample_root: P
 
 def test_utf8_char_straddling_64k_chunk_decodes_correctly(registry, sample_root: Path):
     """The default 64 KiB chunk cuts a 3-byte character in half."""
+    (sample_root / "straddle.txt").write_bytes(
+        b"a" * 65535 + "한".encode("utf-8") + b"\nrest"
+    )
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file_range("notes", "straddle.txt", start_line=1, line_count=5)
+    assert out["content"] == "a" * 65535 + "한\nrest"
+    assert out["total_lines"] == 2
+
+
 def test_http_read_range_start_line_bounds_are_enforced(registry, sample_root: Path):
     """Direct HTTP handling must refuse out-of-range start_line/line_count
     with invalid-argument instead of silently clamping them."""
@@ -295,14 +304,6 @@ def test_http_read_range_start_line_bounds_are_enforced(registry, sample_root: P
     )
     assert ok.status_code == 200
     assert ok.json()["total_lines"] == 2
-
-    (sample_root / "straddle.txt").write_bytes(
-        b"a" * 65535 + "한".encode("utf-8") + b"\nrest"
-    )
-    bridge = ReadOnlyBridge(registry)
-    out = bridge.read_file_range("notes", "straddle.txt", start_line=1, line_count=5)
-    assert out["content"] == "a" * 65535 + "한\nrest"
-    assert out["total_lines"] == 2
 
 
 def test_range_and_tail_handle_crlf(registry, sample_root: Path):
