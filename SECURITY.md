@@ -92,7 +92,7 @@ The bridge enforces these properties:
     raw exception text; unexpected exceptions are logged with the exception
     type, stack frames, and an incident id (never the raw exception message,
     which may embed tokens or paths) and reported only as `internal-error`.
-13. Strict input parsing. HTTP JSON bodies are parsed with non-standard
+12. Strict input parsing. HTTP JSON bodies are parsed with non-standard
     constants (`NaN`, `Infinity`, `-Infinity`) rejected, and parser errors
     (`UnicodeDecodeError`, `JSONDecodeError`, `ValueError`, `RecursionError`)
     map to `400 invalid-json` rather than an unhandled server error. Request
@@ -101,7 +101,7 @@ The bridge enforces these properties:
     arriving on `POST /mcp` (this server never issues server-to-client
     requests) are rejected with `400 unexpected-json-rpc-response` instead of
     a misleading `-32600` with HTTP 200.
-12. Notification handling. Only a *valid* JSON-RPC envelope without an `id` is
+13. Notification handling. Only a *valid* JSON-RPC envelope without an `id` is
     treated as a notification: malformed objects are answered with JSON-RPC
     errors instead of being swallowed, an empty HTTP body returns `400`, and a
     `notifications/*` method carrying an `id` is an error. Valid notifications

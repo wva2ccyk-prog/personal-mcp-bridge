@@ -6,6 +6,25 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once it
 leaves alpha.
 
 ## [Unreleased]
+### Security (final hardening round)
+- Escaped lone Unicode surrogates in incoming JSON (`\ud800`–`\udfff`) are
+  rejected with `400 invalid-json`. Python's parser accepts them into Python
+  strings the HTTP serializer cannot encode to UTF-8, so the parsed object is
+  recursively validated after `json.loads` succeeds - ids, methods, tool
+  names, parameter keys/values, and nested structures. Valid surrogate pairs
+  (non-BMP characters) and normal Korean/emoji text still work.
+- JSON-RPC validation order is deterministic: `jsonrpc`, then `method`, then
+  `id` type, then `params` type. An invalid id combined with malformed params
+  always returns `-32600` with `id: null`.
+- Dedicated HTTP endpoints (`/read`, `/read-range`, `/tail`, `/search`) now
+  strictly validate an explicit `max_chars` against `1..BRIDGE_READ_MAX_CHARS`
+  and return `400 invalid-argument` instead of silently clamping, matching MCP
+  and `/call`.
+- `read_multiple_files.max_chars` is now explicitly an aggregate
+  caller-visible payload-string budget counted in Python characters - not a
+  serialized JSON or HTTP response cap. The response reports
+  `limits.max_payload_chars` / `limits.used_payload_chars`.
+
 ### Security (protocol/input hardening round)
 - HTTP JSON parsing is strict: `NaN`, `Infinity`, and `-Infinity` are rejected
   via `parse_constant`, and `UnicodeDecodeError`, `JSONDecodeError`,
@@ -25,9 +44,11 @@ leaves alpha.
   absolute paths, or file contents) are no longer written to logs. Only the
   exception type, stack frames, and an incident id are logged; caller-facing
   output stays `internal-error`.
-- `read_multiple_files` treats `max_chars` as a whole-response budget
-  (paths, refs, error codes, content, and per-item overhead), stops emitting
-  items once exhausted, and reports a top-level `truncated` flag.
+- `read_multiple_files` treats `max_chars` as an aggregate caller-visible
+  payload-string budget (paths, refs, error codes, content, and a per-item
+  allowance, counted as Python characters); it is not a serialized JSON or
+  HTTP response cap. The response reports `max_payload_chars` /
+  `used_payload_chars`.
 - String arguments are length-capped in the tool schemas (paths/queries at
   1024 chars) and `read_file_range.start_line` carries its 1,000,000 maximum,
   so MCP, `/call`, and the dedicated HTTP endpoints agree on bounds instead of

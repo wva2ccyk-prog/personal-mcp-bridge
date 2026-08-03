@@ -881,9 +881,11 @@ round:
   stable `request-body-too-large` code replaces an interpolated message.
 - **Secret-free logs** — unexpected exception messages are not logged; only
   type, frames, and an incident id are.
-- **Aggregate response budget** — `read_multiple_files` counts paths, refs,
-  error codes, content, and overhead against `max_chars`, with a top-level
-  `truncated` flag.
+- **Aggregate string-field budget** — `read_multiple_files` counts the
+  caller-visible payload strings (paths, refs, error codes, content) plus a
+  per-item allowance against `max_chars`, counted as Python characters and
+  reported as `max_payload_chars`/`used_payload_chars`. It is not a serialized
+  JSON or HTTP response cap, and the docs say so explicitly.
 - **Schema/runtime alignment** — `start_line` carries its 1,000,000 maximum
   and string args are capped at 1024 chars; the HTTP endpoints refuse
   out-of-range values instead of clamping.
@@ -893,3 +895,26 @@ round:
 
 The package remains at `0.3.0` while the PR is under review; a version bump is
 a required pre-release step.
+
+## 13. Review round four.
+
+A fourth review found final protocol and accuracy issues, all fixed:
+
+- **Unpaired surrogate rejection** — escaped lone surrogates (`\ud800`..) in
+  incoming JSON are rejected as `400 invalid-json` via a recursive
+  post-parse validation, so no `UnicodeEncodeError` at serialization can
+  escape as an HTTP 500. Valid surrogate pairs and normal non-BMP text still
+  work.
+- **Deterministic id precedence** — the JSON-RPC handler validates `jsonrpc`,
+  `method`, then `id` type, then `params`, so an invalid id combined with
+  malformed params returns exactly `-32600` with `id: null`.
+- **HTTP `max_chars` strictness** — `/read`, `/read-range`, `/tail`, and
+  `/search` reject explicit out-of-range `max_chars` with `400
+  invalid-argument` instead of silently clamping, matching MCP and `/call`.
+- **Aggregate budget semantics** — `read_multiple_files.max_chars` is
+  documented as a caller-visible payload-string budget in Python characters
+  (not a serialized response cap) and reported as
+  `max_payload_chars`/`used_payload_chars`.
+- **Test repair** — the accidentally empty 64 KiB UTF-8 chunk-boundary test
+  was restored as an independent test, separating it from the unrelated HTTP
+  bounds test, and the tautological serialized-size assertion was removed.

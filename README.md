@@ -181,11 +181,13 @@ are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
   1024 chars), and bad array items are refused with an `invalid-params` error.
   A tool that runs and fails (missing file, excluded path, unknown root) stays
   a normal MCP result with `isError: true`.
-- `read_multiple_files` treats `max_chars` as a whole-response budget: it
-  counts the requested path, the generated reference, the error code, the file
-  content, and a small per-item overhead. Once exhausted, remaining
-  caller-supplied paths are not emitted and a top-level `truncated` flag is
-  set.
+- `read_multiple_files` treats `max_chars` as an *aggregate caller-visible
+  payload-string budget*, not a serialized JSON or HTTP response cap. It
+  counts the requested path, the generated reference, the error code, and the
+  file content as Python Unicode characters, plus a fixed conservative
+  per-item allowance for structure. Once exhausted, remaining caller-supplied
+  paths are not emitted and a top-level `truncated` flag is set. The response
+  reports `limits.max_payload_chars` / `limits.used_payload_chars`.
 - The MCP `initialize` handshake validates its parameters (`protocolVersion`
   non-empty string, `capabilities` object, `clientInfo` object with non-empty
   `name`/`version`) and rejects malformed requests with `-32602`. A supported

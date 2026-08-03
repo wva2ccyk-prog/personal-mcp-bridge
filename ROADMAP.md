@@ -96,8 +96,20 @@ model as documented and the safety model as implemented.
 - `done` Many-chunk body allocation bounded via a single `bytearray`.
 - `done` Unexpected exception messages removed from server logs (type +
   frames + incident id only).
-- `done` `read_multiple_files` counts the whole response against `max_chars`
-  with a top-level `truncated` flag.
+- `done` `read_multiple_files` counts the caller-visible payload strings
+  against `max_chars` (an aggregate string-field budget in Python characters,
+  reported as `max_payload_chars`/`used_payload_chars`, not a serialized
+  response cap) with a top-level `truncated` flag.
+- `done` Reject escaped lone Unicode surrogates in parsed JSON (IDS, methods,
+  params keys/values, nested structures) while keeping valid non-BMP text.
+- `done` Deterministic JSON-RPC validation order (jsonrpc, method, id type,
+  params), so an invalid id combined with invalid params returns exactly
+  `-32600` with `id: null`.
+- `done` Strict `max_chars` bounds on the dedicated HTTP endpoints, matching
+  MCP and `/call` (explicit out-of-range values are refused, not clamped).
+- `done` Repair the accidentally empty 64 KiB UTF-8 chunk-boundary test and
+  remove the tautological serialized-size assertion.
+
 - `done` Schema/runtime alignment: `start_line` maximum and 1024-char string
   caps enforced on every surface; HTTP endpoints refuse instead of clamping.
 - `planned` Version bump to `0.4.0` (or the next appropriate version) as a
