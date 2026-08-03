@@ -791,3 +791,43 @@ Not addressed here, and deliberately left for a maintainer decision:
 - **Windows verification.** Everything here was developed and tested on macOS;
   CI covers Windows, but the `Host`/`Origin` and streaming paths have not been
   exercised on a Windows host by hand.
+- **Parser sandboxing.** The third-party parser libraries (pypdf, python-docx,
+  python-pptx, openpyxl) run in-process; an OOXML archive-bomb preflight
+  reduces the risk but does not sandbox the parsers themselves.
+- **Action-pin verification.** The CI workflow pins `actions/checkout` and
+  `actions/setup-python` to commit SHAs, but the pinned versions have not been
+  manually audited for the current workflow.
+
+## 10. Additional hardening implemented in PR #3
+
+Beyond the original review findings, this PR also implements:
+
+- **HTTP request body streaming** — `_json_body` reads from `request.stream()`
+  incrementally and stops with `413` as soon as the limit is crossed, rather
+  than calling `request.body()` first. `Content-Length` is not trusted as the
+  only enforcement, and malformed or negative values are rejected with `400`.
+- **MCP notification 202** — Notifications return `HTTP 202 Accepted` with no
+  body instead of `204 No Content`, per the Streamable HTTP transport.
+- **Server-side JSON-RPC and tool argument validation** — Envelope checks
+  (`jsonrpc` must be `"2.0"`, method must be a string, params must be an
+  object, ids must be valid types) and exact-type argument validation (a string
+  is not a boolean, a boolean is not an integer, integer bounds, array rules).
+  `POST /call` runs the same validation as `POST /mcp`.
+- **Rate limiting** — In-memory fixed-window per-peer limiter. Defaults to
+  disabled in private mode; public/tunnel mode always has a finite default
+  (600/min). Keyed by socket peer address only; never trusts `X-Forwarded-For`
+  or `Forwarded`. Refusals return `429` with `rate-limited` and `Retry-After`.
+- **Stable public error codes** — All caller-facing surfaces use documented
+  codes (`path-excluded`, `file-not-found`, `not-a-directory`,
+  `invalid-argument`, `permission-denied`, `unknown-root`, `archive-rejected`,
+  `internal-error`) instead of raw exception text. Unexpected failures are
+  logged server-side with their traceback.
+- **OOXML archive-bomb preflight** — ZIP directory inspection for member
+  count, total uncompressed size, per-member size, compression ratio,
+  encrypted entries, and unsafe member names before any parser touches the
+  archive. Configurable via `BRIDGE_DOC_MAX_*` environment variables.
+- **`list_files` output cap** — Returns at most `BRIDGE_LIST_FILES_MAX_ENTRIES`
+  entries with a `truncated` flag; true pagination is a documented follow-up.
+- **CI hardening** — Workflow permissions are `contents: read`, actions are
+  pinned to immutable commit SHAs, and a `package` job builds the wheel and
+  smoke-tests the installed package.

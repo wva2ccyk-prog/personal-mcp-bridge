@@ -118,16 +118,46 @@ the MCP connector after changing any of these, since some clients cache schemas.
 | `BRIDGE_XLSX_MAX_SHEETS` | `20` | Sheets read per workbook. |
 | `BRIDGE_XLSX_MAX_ROWS` | `2000` | Rows read per sheet. |
 | `BRIDGE_XLSX_MAX_COLS` | `50` | Columns read per row. |
+| `BRIDGE_LIST_FILES_MAX_ENTRIES` | `1000` | Maximum entries returned by `list_files`; results beyond this are truncated. |
+| `BRIDGE_RATE_LIMIT_PER_MINUTE` | `0` (disabled) | Per-peer HTTP rate limit. In public/tunnel mode a finite default (600/min) applies if unset; setting it to `0` is refused at startup. |
+| `BRIDGE_DOC_MAX_ARCHIVE_MEMBERS` | `1024` | OOXML preflight: maximum member count. |
+| `BRIDGE_DOC_MAX_UNCOMPRESSED_BYTES` | `134217728` | OOXML preflight: maximum total uncompressed size. |
+| `BRIDGE_DOC_MAX_MEMBER_BYTES` | `33554432` | OOXML preflight: maximum single-member uncompressed size. |
+| `BRIDGE_DOC_MAX_COMPRESSION_RATIO` | `100` | OOXML preflight: maximum compression ratio per member. |
 
 Compatibility aliases `BRIDGE_MAX_READ_CHARS`, `BRIDGE_MAX_READ_BYTES`, and
 `BRIDGE_MAX_FILE_BYTES` are still accepted for existing setups.
 
 `read_file` streams only the bytes it will return, and `read_file_range` and
-`tail_file` stream a bounded window, so they work on files of any size and are
-not subject to `BRIDGE_SEARCH_MAX_FILE_BYTES`. That cap applies to `search`,
-which scans whole files. Documents are the exception: their parser libraries
-read the entire file, so anything above `BRIDGE_DOC_MAX_FILE_BYTES` is refused
-before parsing starts.
+`tail_file` stream a bounded window from a fixed-size chunk reader, so they
+work on files of any size, including files that are one enormous line (or have
+no newlines at all), without scaling peak memory to the file size. Requests
+bodies are streamed and bounded too: consumption stops with `413` the moment
+more than `BRIDGE_HTTP_MAX_BODY_BYTES` has been received, and `Content-Length`
+is not trusted as the only enforcement. Documents are the exception at the
+parse layer: their third-party libraries read whole files, so oversized ones
+are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
+
+## HTTP and error behavior
+
+- `POST /mcp` returns `200` for JSON-RPC responses and `202 Accepted` with no
+  body for notifications, as the MCP Streamable HTTP transport requires.
+- Error responses use stable codes rather than raw exception text:
+  `path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
+  `permission-denied`, `unknown-root`, `archive-rejected`, and `internal-error`.
+  Unexpected failures are logged server-side with their traceback and surfaced
+  only as `internal-error`, so an OS-level exception can never leak an absolute
+  local path.
+- Tool arguments are validated server-side against each tool's schema, and
+  `POST /call` runs the same validation as `POST /mcp`. Missing required
+  properties, unknown properties, wrong types (a string is not a boolean, a
+  boolean is not an integer), out-of-range integers, and bad array items are
+  refused with an `invalid-params` error. A tool that runs and fails (missing
+  file, excluded path, unknown root) stays a normal MCP result with
+  `isError: true`.
+- Requests over the limit return `429` with `rate-limited` and a `Retry-After`
+  header. The limiter is keyed by socket peer address only and never trusts
+  `X-Forwarded-For` or `Forwarded`.
 
 ## Browser access control
 
@@ -144,6 +174,14 @@ Requests that fail return `403` with `host-not-allowed` or `origin-not-allowed`.
 `curl` and most MCP clients send no `Origin`, and those requests are accepted;
 token auth still applies. If you reach the bridge by any name other than
 `localhost`, `127.0.0.1`, or `::1`, add it to `BRIDGE_ALLOWED_HOSTS`.
+
+`BRIDGE_ALLOWED_ORIGINS` is an **anti-rebinding allowlist, not CORS**. The
+bridge never emits `Access-Control-Allow-Origin` and does not handle `OPTIONS`
+preflight, so a browser-based cross-origin application cannot read responses
+from the bridge. That is deliberate: this is a file bridge for MCP clients and
+`curl`, not a public web API, and there is no wildcard CORS anywhere. To reach
+the bridge from a browser extension or same-origin web app, proxy it server-side
+from your own origin.
 
 ## Excluded paths
 

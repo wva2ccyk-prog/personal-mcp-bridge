@@ -36,10 +36,38 @@ model as documented and the safety model as implemented.
   a CI job installing `".[documents,test]"`.
 - `done` Document `BRIDGE_XLSX_MAX_SHEETS`, `BRIDGE_XLSX_MAX_ROWS`, and
   `BRIDGE_XLSX_MAX_COLS`.
+- `done` Make range and tail reads truly memory-bounded. A chunked streaming
+  line scanner decodes UTF-8 across chunk boundaries and clips each logical
+  line, so a file that is one enormous line (or has no newline at all) no
+  longer forces an allocation proportional to the file.
+- `done` Stream and bound HTTP request bodies. Consumption stops with `413`
+  the moment the limit is crossed; `Content-Length` is not trusted as the
+  only enforcement.
+- `done` Return HTTP `202 Accepted` with no body for MCP notifications, per
+  the Streamable HTTP transport.
+- `done` Validate JSON-RPC envelopes and tool arguments server-side (required
+  properties, unknown-property rejection, exact types, integer bounds, array
+  rules); `/call` runs the same validation as `/mcp`.
+- `done` Rate-limit the HTTP surface in public/tunnel mode with a finite
+  default; private mode stays unlimited unless configured
+  (`BRIDGE_RATE_LIMIT_PER_MINUTE`).
+- `done` Sanitize every public error path: stable codes for known failures,
+  `internal-error` (with server-side logging) for everything else, so no
+  absolute path or token can leak through an OS-level exception.
+- `done` Preflight OOXML archives (DOCX/PPTX/XLSX) for archive bombs before
+  any parser touches them, and bound extracted-text accumulation.
+- `done` Cap `list_files` output at `BRIDGE_LIST_FILES_MAX_ENTRIES` with a
+  `truncated` field.
 - `planned` Decide the fate of the generic `/call` endpoint. Its localhost-only
   guarantee relies on forwarded headers that common tunnels omit; the docs now
   say so. It duplicates `POST /mcp`, so removing it would shrink the surface at
   no functional cost, but that is a breaking change for its own release.
+- `planned` Real pagination for `list_files`. The current cap returns the
+  first `BRIDGE_LIST_FILES_MAX_ENTRIES` entries with a `truncated` flag;
+  cursor-based pagination would need an API change and is deliberately
+  deferred.
+- `exploring` Optional read-only listing of a directory's entries (still
+  alias-scoped, still no traversal) if a concrete operator need appears.
 
 ## Near term
 

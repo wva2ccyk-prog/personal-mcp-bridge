@@ -63,6 +63,7 @@ _DOC_ALLOWLIST = {
     "test_export_hygiene.py",
     "README.md",
     ".env.example",
+    "ci.yml",
 }
 
 

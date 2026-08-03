@@ -33,6 +33,23 @@ leaves alpha.
 - Bearer tokens are compared with `hmac.compare_digest` instead of `!=`, which
   short-circuited and leaked the token to timing analysis.
 
+- Bearer tokens are compared with `hmac.compare_digest` instead of `!=`, which
+  short-circuited and leaked the token to timing analysis.
+- Every caller-facing surface now returns stable, documented error codes
+  instead of raw exception text. Unexpected failures are logged server-side
+  with their traceback and reported only as `internal-error`, so an OS-level
+  exception can never leak an absolute local path, an environment value, or a
+  token.
+- HTTP request bodies are streamed and bounded: consumption stops with `413`
+  as soon as more than `BRIDGE_HTTP_MAX_BODY_BYTES` has been received, and
+  `Content-Length` is not trusted as the only enforcement (malformed or
+  negative values are rejected with `400`).
+- MCP notifications return HTTP `202 Accepted` with no body instead of
+  `204 No Content`, per the Streamable HTTP transport.
+- JSON-RPC envelopes and tool arguments are validated server-side; the old
+  silent `str()`/`int()`/`bool()` coercions are gone, and `POST /call` runs the
+  same validation as `POST /mcp`.
+
 ### Added
 - `BRIDGE_ALLOWED_ORIGINS`, `BRIDGE_ALLOWED_HOSTS`, and
   `BRIDGE_DOC_MAX_FILE_BYTES`. The previously undocumented
@@ -42,6 +59,29 @@ leaves alpha.
   on every previous run, so the advertised PDF/DOCX/PPTX/XLSX support had no
   coverage; `BRIDGE_REQUIRE_DOCUMENTS=1` now makes a missing parser a failure
   rather than a silent skip.
+- OOXML archive-bomb preflight: DOCX/PPTX/XLSX archives are inspected before
+  any parser touches them. Archives with too many members, excessive total or
+  single-member uncompressed sizes, excessive compression ratios, encrypted
+  entries, absolute member paths, or traversal components are refused with
+  `archive-rejected`. PDF is not a ZIP container and is not preflighted.
+  Configurable via `BRIDGE_DOC_MAX_ARCHIVE_MEMBERS`,
+  `BRIDGE_DOC_MAX_UNCOMPRESSED_BYTES`, `BRIDGE_DOC_MAX_MEMBER_BYTES`, and
+  `BRIDGE_DOC_MAX_COMPRESSION_RATIO`. Document text extraction stops
+  accumulating once the character budget is exhausted.
+- In-memory per-peer rate limiting for the HTTP surface. Keyed by socket peer
+  address only (never `X-Forwarded-For` or `Forwarded`). Defaults to disabled
+  in private mode; public/tunnel mode always has a finite limit (default
+  600/min) and refuses an explicit `0`. Refusals return `429` with
+  `rate-limited` and `Retry-After`. Configurable via
+  `BRIDGE_RATE_LIMIT_PER_MINUTE`.
+- `read_file_range` and `tail_file` now use a chunked streaming line scanner
+  that decodes UTF-8 incrementally across chunk boundaries, clips each logical
+  line to the output limit, and enforces a global output character budget
+  instead of `last_lines x max_chars`. Peak memory stays bounded even for
+  files with no newline at all.
+- CI job that builds the wheel and smoke-tests the installed package.
+- CI workflow permissions are now `contents: read` and GitHub Actions are
+  pinned to immutable commit SHAs.
 
 ### Fixed
 - `tail_file` can read `.log` files again. `.log` was in the sensitive-suffix

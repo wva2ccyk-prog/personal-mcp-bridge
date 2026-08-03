@@ -62,7 +62,17 @@
    python-docx, python-pptx, openpyxl) on file content, which extends the
    trust boundary to those libraries. Parsing stays read-only and never
    executes document content; a parse failure degrades to no text rather than
-   raising.
+   raising. OOXML formats (DOCX/PPTX/XLSX) additionally pass archive-bomb
+   preflight (member count, total uncompressed size, per-member size,
+   compression ratio, encrypted entries, member names) before any parser
+   touches the file, so a compressed "bomb" that is below the file-size
+   limit cannot expand into a huge payload during parsing.
+
+8. Network-layer resource exhaustion (HTTP flood).
+   An in-memory fixed-window rate limiter keyed by socket peer address
+   protects the whole HTTP surface. Public/tunnel mode always has a finite
+   default limit (600/min, configurable); private mode is unlimited by
+   default. State is periodically pruned and capped.
 
 ## Out of scope
 

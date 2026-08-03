@@ -39,9 +39,15 @@ The bridge enforces these properties:
    characters) so a caller cannot exhaust memory; `read_file`/`search` report
    the applied `limits`.
    `read_file` reads only the bytes it will return, and `read_file_range` and
-   `tail_file` stream a bounded window, so peak memory does not scale with file
-   size. Documents are the exception: their parsers read whole files, so
-   oversized ones are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
+   `tail_file` use a fixed-size chunk reader that clips each logical line to
+   the output limit, so peak memory stays bounded even for files with no
+   newline at all and does not scale with file size. HTTP request bodies are
+   streamed and bounded too: consumption stops with `413` the moment the
+   limit is crossed, and `Content-Length` is not trusted as the only
+   enforcement. Documents are the exception: their parsers read whole files,
+   so oversized ones are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`),
+   and OOXML formats (DOCX/PPTX/XLSX) additionally pass archive-bomb
+   preflight inspection before a parser touches them.
 8. Secret and runtime path exclusion. Common secret, runtime, dependency,
    cache, and generated-output paths are excluded from listing, direct reads,
    and search traversal: every `.env*` variant, token/secret/credential-prefixed
@@ -58,6 +64,19 @@ The bridge enforces these properties:
    suppress it. Refusals return `403` with `host-not-allowed` or
    `origin-not-allowed`.
 
+10. Rate limiting. Public/tunnel mode always has a finite rate limit (default
+    600/min, configurable via `BRIDGE_RATE_LIMIT_PER_MINUTE`). The limiter is
+    keyed by socket peer address only, never `X-Forwarded-For` or `Forwarded`.
+    Private mode is unlimited by default; an explicit `0` disables the
+    limiter. Refusals return `429` with `rate-limited` and `Retry-After`.
+11. Stable error codes. All caller-facing errors use documented codes
+    (`path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
+    `permission-denied`, `unknown-root`, `archive-rejected`, `internal-error`)
+    instead of raw exception text. Unexpected failures are logged with their
+    traceback and reported only as `internal-error`, so an OS-level exception
+    can never leak an absolute local path, an environment value, or a token.
+    MCP notifications return `202 Accepted` with no body, as the MCP Streamable
+    HTTP transport requires.
 ## Browser-facing allowlists
 
 A page the operator merely visits can point a `fetch()` at `127.0.0.1`, so
