@@ -141,23 +141,41 @@ are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
 ## HTTP and error behavior
 
 - `POST /mcp` returns `200` for JSON-RPC responses and `202 Accepted` with no
-  body for notifications, as the MCP Streamable HTTP transport requires.
+  body for *valid* notifications (a well-formed envelope with no `id`), as the
+  MCP Streamable HTTP transport requires. A malformed object is not a
+  notification: it receives a JSON-RPC error response (`-32600`/`-32602`), and
+  an empty HTTP body returns `400 invalid-json`. A `notifications/*` method
+  carrying an `id` is an error (`-32600`), never a silent 202.
 - Error responses use stable codes rather than raw exception text:
   `path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
-  `permission-denied`, `unknown-root`, `archive-rejected`, and `internal-error`.
-  Unexpected failures are logged server-side with their traceback and surfaced
-  only as `internal-error`, so an OS-level exception can never leak an absolute
-  local path.
+  `permission-denied`, `unknown-root`, `archive-rejected`, `unknown-tool`,
+  and `internal-error`. Unexpected failures are logged server-side with their
+  traceback and surfaced only as `internal-error`, so an OS-level exception
+  can never leak an absolute local path. This applies to HTTP endpoints,
+  `POST /call`, MCP tool results, JSON-RPC internal errors, and per-file
+  results of `read_multiple_files`.
 - Tool arguments are validated server-side against each tool's schema, and
-  `POST /call` runs the same validation as `POST /mcp`. Missing required
-  properties, unknown properties, wrong types (a string is not a boolean, a
-  boolean is not an integer), out-of-range integers, and bad array items are
-  refused with an `invalid-params` error. A tool that runs and fails (missing
-  file, excluded path, unknown root) stays a normal MCP result with
-  `isError: true`.
+  `POST /call` uses the same exact-type validation, including its envelope:
+  `tool` must be a non-empty string and `args` must be an object when
+  present — no `str()` coercion and no collapsing of falsy `args` values.
+  Missing required properties, unknown properties, wrong types (a string is
+  not a boolean, a boolean is not an integer), out-of-range integers, and bad
+  array items are refused with an `invalid-params` error. A tool that runs
+  and fails (missing file, excluded path, unknown root) stays a normal MCP
+  result with `isError: true`.
+- The MCP `initialize` handshake validates its parameters (`protocolVersion`
+  non-empty string, `capabilities` object, `clientInfo` object with non-empty
+  `name`/`version`) and rejects malformed requests with `-32602`. A supported
+  requested protocol version is echoed back; an unsupported one is answered
+  with the server's own selected version (`2025-06-18`) rather than claimed.
+  This in-protocol negotiation is distinct from the HTTP
+  `MCP-Protocol-Version` header check, which refuses the request outright
+  with `400`.
 - Requests over the limit return `429` with `rate-limited` and a `Retry-After`
   header. The limiter is keyed by socket peer address only and never trusts
-  `X-Forwarded-For` or `Forwarded`.
+  `X-Forwarded-For` or `Forwarded`. `GET /health` reports both
+  `configured_rate_limit_per_minute` and `effective_rate_limit_per_minute`
+  (in public mode an unset variable still applies the finite default).
 
 ## Browser access control
 

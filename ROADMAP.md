@@ -29,9 +29,13 @@ model as documented and the safety model as implemented.
 - `done` Fix the bounded-read helpers: `.log` files are readable again, and
   range/tail stream instead of reusing the whole-file search cap.
 - `done` Enforce `read_multiple_files`' advertised `maxItems` cap server-side.
-- `done` Align the MCP surface with the spec: `isError` results for
-  tool-execution failures, `MCP-Protocol-Version` handling, and no responses to
-  notifications.
+- `done` Apply selected MCP transport and tool-conformance fixes: `isError`
+  results for tool-execution failures, `MCP-Protocol-Version` handling,
+  responses only to valid notifications (malformed objects are answered with
+  JSON-RPC errors, `notifications/*` with an `id` is `-32600`), validated
+  `initialize` parameters with explicit protocol negotiation, and `202` for
+  valid notifications. This is not full lifecycle/session conformance: only
+  the handshake, tools, and notifications are implemented and tested.
 - `done` Remove the undeclared `bs4` requirement for `.html` extraction and add
   a CI job installing `".[documents,test]"`.
 - `done` Document `BRIDGE_XLSX_MAX_SHEETS`, `BRIDGE_XLSX_MAX_ROWS`, and
@@ -66,6 +70,23 @@ model as documented and the safety model as implemented.
   first `BRIDGE_LIST_FILES_MAX_ENTRIES` entries with a `truncated` flag;
   cursor-based pagination would need an API change and is deliberately
   deferred.
+- `planned` Full MCP lifecycle/session enforcement. The current surface is a
+  stateless subset (initialize handshake, tools/list, tools/call,
+  notifications); session state, resource subscriptions, sampling, and root
+  changes are not implemented. Do not claim full MCP conformance until they
+  are.
+- `done` Fix `tail_file` window accounting: the deque auto-eviction no longer
+  desyncs the character-budget counter from the retained content.
+- `done` Route `read_multiple_files` per-file failures through the shared
+  error classifier.
+- `done` Exact-type validation for the `POST /call` envelope (no coercion of
+  tool/args) and stable `unknown-tool` for unknown tools.
+- `done` Validate JSON-RPC envelopes before notification classification.
+- `done` Validate `initialize` parameters and negotiate the protocol version
+  explicitly.
+- `done` Expose the effective rate limit on `/health` (configured vs
+  effective).
+
 - `exploring` Optional read-only listing of a directory's entries (still
   alias-scoped, still no traversal) if a concrete operator need appears.
 

@@ -7,6 +7,50 @@ leaves alpha.
 
 ## [Unreleased]
 
+### Security (review follow-up round)
+- `tail_file` no longer uses `deque(maxlen=...)`, whose silent auto-eviction
+  left the character-budget counter stale and could later discard valid tail
+  lines. Both the line-count window and the character budget are now enforced
+  explicitly; dropping for the window is normal tail behavior, dropping for
+  the budget sets `truncated`.
+- Per-file failures in `read_multiple_files` are routed through the shared
+  error classifier, so a raw OS exception (which may embed an absolute path,
+  an environment value, or a token) can no longer reach a caller inside a
+  successful aggregate result.
+- `POST /call` now validates its envelope with exact types: `tool` must be a
+  non-empty string and `args` must be an object when present. Falsy `args`
+  values are no longer collapsed to `{}` and tool names are no longer
+  stringified before validation; unknown tools return the stable
+  `unknown-tool` code.
+- Malformed JSON-RPC objects are no longer treated as notifications. The
+  envelope is validated before the id-absence check, so `{}`, a missing
+  `jsonrpc`, a missing method, or a `notifications/*` method carrying an `id`
+  (now `-32600`) all receive responses. Only valid envelopes without an `id`
+  get HTTP 202, and an empty HTTP body returns `400 invalid-json`.
+- `initialize` parameters are validated (`protocolVersion` non-empty string,
+  `capabilities` object, `clientInfo` object with non-empty `name`/`version`),
+  and protocol negotiation echoes a supported requested version or selects
+  the server's own version for an unsupported one.
+- OOXML preflight rejects ZIP entries declaring `file_size > 0` with
+  `compress_size == 0` as an implausible compression ratio, closing the gap
+  where the ratio check was skipped.
+- `/health` now reports both `configured_rate_limit_per_minute` and
+  `effective_rate_limit_per_minute`; previously public mode with an unset
+  variable reported `0` while the limiter actually applied the 600/min
+  default.
+
+### Added
+- Regression tests for the tail window accounting, aggregate-error
+  sanitization, `/call` exact-type matrix, JSON-RPC validation order,
+  `initialize` parameter matrix, health rate-limit reporting, and the OOXML
+  zero-compressed-size edge case.
+
+### Fixed
+- Duplicated bearer-token changelog entry removed.
+- The autouse test environment fixture now clears every PR #3 configuration
+  variable, so tests never depend on the invoking shell's environment.
+
+
 ### Security
 - **Breaking.** Every request is now checked for DNS-rebinding shape before
   routing: `Host` must name this machine or appear in the new

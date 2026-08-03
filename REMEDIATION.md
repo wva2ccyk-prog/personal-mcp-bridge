@@ -830,4 +830,34 @@ Beyond the original review findings, this PR also implements:
   entries with a `truncated` flag; true pagination is a documented follow-up.
 - **CI hardening** — Workflow permissions are `contents: read`, actions are
   pinned to immutable commit SHAs, and a `package` job builds the wheel and
-  smoke-tests the installed package.
+  smoke-tests the installed package. The action pins were lifted to the
+  current Node-24 majors (checkout v7.0.1, setup-python v7.0.0) to clear the
+  Node 20 deprecation warnings, still pinned to immutable SHAs.
+
+## 11. Review round two.
+
+A second review found additional correctness issues, all fixed in this round:
+
+- **`tail_file` window accounting** — silently auto-evicted `deque(maxlen=...)`
+  left the character-budget counter stale and could discard valid tail lines;
+  both limits are now enforced explicitly.
+- **Aggregate-error sanitization** — `read_multiple_files` now routes per-file
+  failures through the shared classifier instead of embedding raw exception
+  text.
+- **`/call` exact-type validation** — the envelope is validated before
+  dispatch (non-empty string `tool`, object `args` when present); falsy `args`
+  and stringified tool names are no longer coerced, and unknown tools return
+  the stable `unknown-tool` code.
+- **JSON-RPC notification order** — the envelope is validated before the
+  id-absence notification check; malformed objects are answered, `notifications/*`
+  with an `id` is `-32600`, and an empty HTTP body is `400 invalid-json`.
+- **`initialize` validation** — `protocolVersion`, `capabilities`, and
+  `clientInfo` are validated, and protocol negotiation is explicit.
+- **Effective rate-limit reporting** — `/health` exposes configured vs
+  effective limits.
+- **OOXML zero-compressed-size edge case** — a doctored entry declaring
+  `file_size > 0` with `compress_size == 0` is rejected as an implausible
+  ratio.
+
+The MCP surface remains a stateless subset (handshake, tools, notifications);
+full lifecycle/session conformance is not claimed.

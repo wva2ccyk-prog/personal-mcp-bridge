@@ -69,14 +69,25 @@ The bridge enforces these properties:
     keyed by socket peer address only, never `X-Forwarded-For` or `Forwarded`.
     Private mode is unlimited by default; an explicit `0` disables the
     limiter. Refusals return `429` with `rate-limited` and `Retry-After`.
+    `/health` reports both the configured and the effective
+    `rate_limit_per_minute` values, so the runtime behavior in public mode
+    (where an unset variable still applies the finite default) is not
+    misreported.
 11. Stable error codes. All caller-facing errors use documented codes
     (`path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
-    `permission-denied`, `unknown-root`, `archive-rejected`, `internal-error`)
-    instead of raw exception text. Unexpected failures are logged with their
-    traceback and reported only as `internal-error`, so an OS-level exception
-    can never leak an absolute local path, an environment value, or a token.
-    MCP notifications return `202 Accepted` with no body, as the MCP Streamable
-    HTTP transport requires.
+    `permission-denied`, `unknown-root`, `archive-rejected`, `unknown-tool`,
+    `internal-error`) instead of raw exception text. This includes the
+    per-file results of `read_multiple_files`, which would otherwise carry a
+    raw OS exception inside a successful aggregate result. Unexpected failures
+    are logged with their traceback and reported only as `internal-error`, so
+    an OS-level exception can never leak an absolute local path, an
+    environment value, or a token.
+12. Notification handling. Only a *valid* JSON-RPC envelope without an `id` is
+    treated as a notification: malformed objects are answered with JSON-RPC
+    errors instead of being swallowed, an empty HTTP body returns `400`, and a
+    `notifications/*` method carrying an `id` is an error. Valid notifications
+    receive `202 Accepted` with no body, as the MCP Streamable HTTP transport
+    requires.
 ## Browser-facing allowlists
 
 A page the operator merely visits can point a `fetch()` at `127.0.0.1`, so
