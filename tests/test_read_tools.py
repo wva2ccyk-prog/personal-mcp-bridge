@@ -274,7 +274,7 @@ def test_read_multiple_files_mixture_respects_budget(registry, sample_root: Path
 
 def test_read_multiple_files_exact_boundary_fits(registry, sample_root: Path):
     """An item whose whole charge lands exactly on the budget is emitted."""
-    (sample_root / "a.txt").write_text("x\n", "utf-8")
+    (sample_root / "a.txt").write_bytes(b"x\n")  # exact bytes, platform-independent
     bridge = ReadOnlyBridge(registry)
     cost = (
         PAYLOAD_ITEM_ALLOWANCE
@@ -290,7 +290,7 @@ def test_read_multiple_files_exact_boundary_fits(registry, sample_root: Path):
 def test_read_multiple_files_one_character_over_boundary_drops_item(
     registry, sample_root: Path
 ):
-    (sample_root / "a.txt").write_text("x\n", "utf-8")
+    (sample_root / "a.txt").write_bytes(b"x\n")
     bridge = ReadOnlyBridge(registry)
     cost = (
         PAYLOAD_ITEM_ALLOWANCE
@@ -308,7 +308,7 @@ def test_read_multiple_files_counts_quotes_and_control_chars(
 ):
     """Quotes, backslashes, and newlines inside content are counted as ordinary
     Python characters of the content field (not JSON-escaped length)."""
-    (sample_root / "q.txt").write_text('say "hi"\\nline\n', "utf-8")
+    (sample_root / "q.txt").write_bytes(b'say "hi"\\nline\n')
     bridge = ReadOnlyBridge(registry)
     out = bridge.read_multiple_files("notes", ["q.txt"], max_chars=1000)
     item = out["files"][0]
@@ -333,7 +333,7 @@ def test_read_multiple_files_unicode_counts_as_python_characters(
     registry, sample_root: Path, text, label
 ):
     """Unicode is counted as Python characters (the API is named max_chars)."""
-    (sample_root / f"{label}.txt").write_text(text, "utf-8")
+    (sample_root / f"{label}.txt").write_bytes(text.encode("utf-8"))
     bridge = ReadOnlyBridge(registry)
     out = bridge.read_multiple_files("notes", [f"{label}.txt"], max_chars=1000)
     item = out["files"][0]
@@ -354,7 +354,7 @@ def test_read_multiple_files_fifty_long_paths_respect_budget(
     whole caller-supplied path list is echoed."""
     paths = ["d" * 200 + f"{n}.txt" for n in range(50)]
     for p in paths:
-        (sample_root / p).write_text("x\n", "utf-8")
+        (sample_root / p).write_bytes(b"x\n")
     bridge = ReadOnlyBridge(registry)
     out = bridge.read_multiple_files("notes", paths, max_chars=1500)
     assert out["truncated"] is True
