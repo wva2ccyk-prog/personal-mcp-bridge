@@ -11,6 +11,8 @@ the bridge is read-only by design.
 
 from __future__ import annotations
 
+import heapq
+from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
@@ -18,7 +20,9 @@ from typing import Any
 
 from . import doc_parsers
 from .config import BridgeSettings, load_settings
+from .errors import classify_exception
 from .fs_safety import (
+    PathSafetyError,
     assert_public_path_allowed,
     is_ignored_rel_path,
     is_sensitive_rel_path,
@@ -26,10 +30,20 @@ from .fs_safety import (
 )
 from .release_mode import include_local_paths
 from .roots import RootRegistry
+from .text_safety import contains_surrogate_code_point
+from .text_stream import iter_streaming_lines
 
 DEFAULT_MAX_READ_BYTES = 256 * 1024
 DEFAULT_MAX_FILE_BYTES = 2 * 1024 * 1024
 DEFAULT_MAX_MATCHES = 200
+#: Mirrors the ``maxItems`` in the ``read_multiple_files`` schema. Schemas are
+#: client-side hints, so the cap has to be enforced here as well.
+MAX_PATHS_PER_CALL = 50
+#: Conservative per-item allowance (keys, separators, indices) charged against
+#: the ``read_multiple_files`` aggregate string-field budget. This is a fixed
+#: estimate of Python Unicode characters, NOT the serialized JSON or HTTP
+#: response size; see :meth:`ReadOnlyBridge.read_multiple_files`.
+PAYLOAD_ITEM_ALLOWANCE = 64
 TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".cfg", ".log", ".py", ".js", ".ts", ".html", ".css",
@@ -40,6 +54,10 @@ TEXT_EXTS = {
 # install has none of them, so read_file/search fall back to being blind to
 # these extensions rather than erroring.
 DOCUMENT_EXTS = {".pdf", ".docx", ".pptx", ".xlsx"}
+#: ZIP-based OOXML formats, which get archive-bomb preflight before any parser
+#: touches them. PDF is not a ZIP container and stays under the plain
+#: document file-size limit.
+OOXML_EXTS = {".docx", ".pptx", ".xlsx"}
 
 
 def _block_location(block: dict) -> str | None:
@@ -58,12 +76,54 @@ def _clamp_text(text: str, max_chars: int) -> tuple[str, bool]:
     return text[:max_chars], True
 
 
+def _read_bounded_bytes(path: Path, limit: int) -> tuple[bytes, bool]:
+    """Read at most ``limit`` bytes, reporting whether more remained.
+
+    Reads ``limit + 1`` so truncation is detected without a second syscall and
+    without ever holding more than the cap (plus one byte) in memory. Reading the
+    whole file first would let a single request against one oversized file
+    exhaust memory, however small the returned slice is.
+    """
+    with path.open("rb") as handle:
+        data = handle.read(limit + 1)
+    if len(data) > limit:
+        return data[:limit], True
+    return data, False
+
+
 def _bounded_int(raw: object, *, default: int, minimum: int, maximum: int) -> int:
     try:
         value = int(raw if raw is not None else default)
     except (TypeError, ValueError):
         value = default
     return max(minimum, min(value, maximum))
+
+
+def _assert_public_reference_safe(rel: str) -> None:
+    """Reject a resolved relative path that is not representable as a public
+    JSON reference.
+
+    A POSIX filename with undecodable bytes is decoded by Python with
+    ``surrogateescape``, producing a string that contains a surrogate code
+    point. Such a value cannot be serialized to UTF-8 JSON, so a direct
+    reference to it is refused with a stable ``path-excluded`` error instead of
+    an unhandled ``UnicodeEncodeError``.
+    """
+    if contains_surrogate_code_point(rel):
+        raise PathSafetyError("path is not representable as a public reference")
+
+
+def _safe_local_path(path: Path) -> str | None:
+    """Return ``str(path)`` when it is safe for UTF-8 JSON output, else None.
+
+    Used for ``INCLUDE_LOCAL_PATHS=1`` debug output: an unsafe local path is
+    omitted rather than passed into ``JSONResponse``, which would raise an
+    unhandled ``UnicodeEncodeError``.
+    """
+    text = str(path)
+    if contains_surrogate_code_point(text):
+        return None
+    return text
 
 
 @dataclass
@@ -108,6 +168,9 @@ class ReadOnlyBridge:
             else (self.settings.max_matches or DEFAULT_MAX_MATCHES)
         )
         self.read_max_chars = self.settings.read_max_chars
+        self.doc_max_file_bytes = self.settings.doc_max_file_bytes
+        self.doc_preflight = self.settings.doc_preflight
+        self.list_files_max_entries = self.settings.list_files_max_entries
 
     def list_roots(self) -> dict:
         """List allowlisted roots as public aliases.
@@ -120,7 +183,9 @@ class ReadOnlyBridge:
         for alias in self.registry.aliases():
             entry: dict = {"alias": alias}
             if expose_paths:
-                entry["local_path"] = str(self.registry.root_path(alias))
+                local_path = _safe_local_path(self.registry.root_path(alias))
+                if local_path is not None:
+                    entry["local_path"] = local_path
             roots.append(entry)
         return {"roots": roots, "empty": self.registry.is_empty}
 
@@ -128,7 +193,11 @@ class ReadOnlyBridge:
         """List immediate children of an allowlisted directory.
 
         Secret/runtime/cache/generated children are skipped so they are never
-        surfaced to a listing caller.
+        surfaced to a listing caller. Output is capped at
+        ``list_files_max_entries`` entries with a ``truncated`` flag; only the
+        top ``max_entries`` (by case-insensitive name) are materialised, so
+        memory stays proportional to the returned slice rather than the
+        directory size.
         """
         root = self.registry.root_path(alias)
         resolved = self.registry.resolve(alias, rel_path)
@@ -137,31 +206,48 @@ class ReadOnlyBridge:
             assert_public_path_allowed(rel_dir)
         if not resolved.is_dir():
             raise NotADirectoryError(f"Not a directory: {alias}/{rel_path}")
-        files = []
-        for child in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
-            try:
-                if child.is_symlink():
+        max_entries = self.list_files_max_entries
+        seen = 0
+
+        def _child_items():
+            nonlocal seen
+            for child in resolved.iterdir():
+                try:
+                    if child.is_symlink():
+                        continue
+                    actual = child.resolve()
+                    actual.relative_to(root)
+                except (OSError, RuntimeError, ValueError):
                     continue
-                actual = child.resolve()
-                actual.relative_to(root)
-            except (OSError, RuntimeError, ValueError):
-                continue
-            rel = actual.relative_to(root).as_posix()
-            if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
-                continue
-            item = {
-                "name": child.name,
-                "ref": self.registry.public_ref(alias, rel),
-                "relative_path": rel,
-                "is_dir": actual.is_dir(),
-                "size": actual.stat().st_size if actual.is_file() else None,
-            }
-            if include_local_paths():
-                item["local_path"] = str(actual)
-            files.append(item)
+                rel = actual.relative_to(root).as_posix()
+                if contains_surrogate_code_point(child.name) or contains_surrogate_code_point(rel):
+                    # A filename with undecodable bytes cannot be surfaced as a
+                    # public reference; skip it so one bad entry does not break
+                    # the whole listing.
+                    continue
+                if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
+                    continue
+                item = {
+                    "name": child.name,
+                    "ref": self.registry.public_ref(alias, rel),
+                    "relative_path": rel,
+                    "is_dir": actual.is_dir(),
+                    "size": actual.stat().st_size if actual.is_file() else None,
+                }
+                if include_local_paths():
+                    local_path = _safe_local_path(actual)
+                    if local_path is not None:
+                        item["local_path"] = local_path
+                seen += 1
+                yield item
+
+        files = heapq.nsmallest(
+            max_entries, _child_items(), key=lambda item: (item["name"].lower(), item["name"])
+        )
         return {
             "ref": self.registry.public_ref(alias, rel_dir),
             "files": files,
+            "truncated": seen > max_entries,
         }
 
     def read_file(self, alias: str, rel_path: str, *, max_chars: int | None = None) -> dict:
@@ -178,23 +264,40 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         ext = resolved.suffix.lower()
-        if ext in DOCUMENT_EXTS and ext in doc_parsers.supported_extensions():
-            data = self._render_document(resolved).encode("utf-8")
-        else:
-            data = resolved.read_bytes()
-        truncated = len(data) > self.max_read_bytes
-        if truncated:
-            data = data[: self.max_read_bytes]
-        text = data.decode("utf-8", errors="replace")
         limit = _bounded_int(
             max_chars,
             default=self.read_max_chars,
             minimum=1,
             maximum=self.read_max_chars,
         )
+        if ext in DOCUMENT_EXTS and ext in doc_parsers.supported_extensions():
+            # Parser libraries read the whole file themselves, so the only
+            # available bound is to refuse an oversized document up front.
+            size = resolved.stat().st_size
+            if size > self.doc_max_file_bytes:
+                raise ValueError(
+                    f"Document exceeds the {self.doc_max_file_bytes} byte parse cap."
+                )
+            if ext in OOXML_EXTS:
+                # Archive-bomb preflight: the ZIP directory is inspected and
+                # suspicious archives are refused before any parser runs.
+                doc_parsers.preflight(resolved, self.doc_preflight)
+            # Extraction stops accumulating once the character budget is
+            # exhausted, so the bridge never concatenates unbounded output.
+            text, doc_truncated = self._render_document(resolved, budget=limit)
+            data = text.encode("utf-8")
+            truncated = doc_truncated or len(data) > self.max_read_bytes
+            if len(data) > self.max_read_bytes:
+                data = data[: self.max_read_bytes]
+        else:
+            data, truncated = _read_bounded_bytes(resolved, self.max_read_bytes)
+        # Cutting mid-sequence is safe: the decode below replaces the partial
+        # bytes with U+FFFD rather than raising.
+        text = data.decode("utf-8", errors="replace")
         text, char_truncated = _clamp_text(text, limit)
         result = {
             "ref": self.registry.public_ref(alias, rel),
@@ -204,7 +307,9 @@ class ReadOnlyBridge:
             "limits": {"max_chars": limit},
         }
         if include_local_paths():
-            result["local_path"] = str(resolved)
+            local_path = _safe_local_path(resolved)
+            if local_path is not None:
+                result["local_path"] = local_path
         return result
 
     def read_file_range(
@@ -216,11 +321,18 @@ class ReadOnlyBridge:
         line_count: int = 120,
         max_chars: int | None = None,
     ) -> dict:
-        """Read a bounded line range from an allowlisted text file."""
+        """Read a bounded line range from an allowlisted text file.
+
+        The file is streamed one line at a time, so memory stays proportional to
+        the requested window rather than the file. Reading a slice of a large
+        file is the point of this tool, so it is not subject to the whole-file
+        cap that applies to search.
+        """
         resolved = self.registry.resolve(alias, rel_path)
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         limit = _bounded_int(
@@ -229,18 +341,46 @@ class ReadOnlyBridge:
             minimum=1,
             maximum=self.read_max_chars,
         )
-        lines = self._read_text_file(resolved).splitlines(keepends=True)
         start_line = _bounded_int(start_line, default=1, minimum=1, maximum=1_000_000)
         line_count = _bounded_int(line_count, default=120, minimum=1, maximum=1000)
-        start_idx = start_line - 1
-        end_idx = min(len(lines), start_idx + line_count)
-        text, truncated = _clamp_text("".join(lines[start_idx:end_idx]), limit)
+        stop = start_line + line_count
+        collected: list[str] = []
+        used = 0
+        total = 0
+        truncated = False
+        # The scanner reads fixed-size byte chunks and clips each logical line
+        # to ``limit`` characters, so neither a huge file nor a single
+        # no-newline line can force a large allocation here.
+        for line in iter_streaming_lines(resolved, max_line_chars=limit):
+            total += 1
+            if not (start_line <= total < stop):
+                continue
+            piece = line.text + ("" if line.clipped or not line.terminated else "\n")
+            if len(piece) > limit:
+                piece = piece[:limit]
+                truncated = True
+            if used + len(piece) > limit:
+                # The global output budget is exhausted: keep the part of this
+                # line that still fits, then stop accumulating.
+                room = limit - used
+                if room > 0:
+                    collected.append(piece[:room])
+                    used += room
+                truncated = True
+                continue
+            collected.append(piece)
+            used += len(piece)
+            if line.clipped:
+                truncated = True
+        text = "".join(collected)
         return {
             "ref": self.registry.public_ref(alias, rel),
             "start_line": start_line,
-            "end_line": end_idx,
-            "total_lines": len(lines),
+            "end_line": min(total, stop - 1),
+            "total_lines": total,
             "content": text,
+            # Per-line clipping and budget exhaustion are truncation too, even
+            # when the joined result happens to land exactly on the cap.
             "truncated": truncated,
             "limits": {"max_chars": limit},
         }
@@ -253,11 +393,16 @@ class ReadOnlyBridge:
         last_lines: int = 120,
         max_chars: int | None = None,
     ) -> dict:
-        """Read the last ``last_lines`` lines from an allowlisted text file."""
+        """Read the last ``last_lines`` lines from an allowlisted text file.
+
+        Streams through the file keeping only a bounded window, so tailing a
+        large or growing file costs memory proportional to ``last_lines``.
+        """
         resolved = self.registry.resolve(alias, rel_path)
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         limit = _bounded_int(
@@ -266,16 +411,49 @@ class ReadOnlyBridge:
             minimum=1,
             maximum=self.read_max_chars,
         )
-        lines = self._read_text_file(resolved).splitlines(keepends=True)
         last_lines = _bounded_int(last_lines, default=120, minimum=1, maximum=2000)
-        start_idx = max(0, len(lines) - last_lines)
-        text, truncated = _clamp_text("".join(lines[start_idx:]), limit)
+        # One global output budget instead of ``last_lines x max_chars``: the
+        # window never retains more than ``limit`` characters total, so a tail
+        # request cannot balloon memory with the window size alone.
+        #
+        # ``deque(maxlen=...)`` is deliberately NOT used: its silent auto-eviction
+        # would drop the oldest line without subtracting its length from ``used``,
+        # so the retained content and the budget accounting would diverge and the
+        # budget loop could later discard valid tail lines. Both limits are
+        # enforced explicitly below.
+        window: deque[tuple[str, int]] = deque()
+        used = 0
+        total = 0
+        truncated = False
+        for line in iter_streaming_lines(resolved, max_line_chars=limit):
+            total += 1
+            piece = line.text + ("" if line.clipped or not line.terminated else "\n")
+            if len(piece) > limit:
+                piece = piece[:limit]
+                truncated = True
+            if len(window) >= last_lines:
+                # The window is full: drop the oldest line to make room. This is
+                # normal tail behavior (the line falls outside the requested
+                # window), so it does not set ``truncated``.
+                _, dropped_len = window.popleft()
+                used -= dropped_len
+            while window and used + len(piece) > limit:
+                # Discard lines that belong to the requested window only because
+                # of the character budget; that IS truncation.
+                _, dropped_len = window.popleft()
+                used -= dropped_len
+                truncated = True
+            window.append((piece, len(piece)))
+            used += len(piece)
+            if line.clipped:
+                truncated = True
+        content = "".join(piece for piece, _ in window)
         return {
             "ref": self.registry.public_ref(alias, rel),
-            "start_line": start_idx + 1,
-            "end_line": len(lines),
-            "total_lines": len(lines),
-            "content": text,
+            "start_line": max(0, total - len(window)) + 1,
+            "end_line": total,
+            "total_lines": total,
+            "content": content,
             "truncated": truncated,
             "limits": {"max_chars": limit},
         }
@@ -288,11 +466,36 @@ class ReadOnlyBridge:
         max_chars_per_file: int | None = None,
         max_chars: int | None = None,
     ) -> dict:
-        """Read several files with per-file and total output caps.
+        """Read several files with per-file and aggregate string-field caps.
 
         Each file is read through :meth:`read_file`, so document formats stay
         citation-aware and the secret-path policy is enforced per file.
+
+        ``max_chars`` (public API name, retained for compatibility) is an
+        **aggregate caller-visible payload-string budget**, not a serialized
+        JSON or HTTP response cap. It counts Python Unicode characters of the
+        caller-visible string fields - the requested ``path``, the generated
+        ``ref``, the ``error`` code, and the ``content`` - plus a fixed
+        conservative per-item allowance (:data:`PAYLOAD_ITEM_ALLOWANCE`) for
+        keys, separators, and indices. It deliberately does not attempt to
+        equal the byte-for-byte serialized response, which additionally
+        includes JSON syntax, escapes, and transport wrappers.
+
+        Items are added only while the budget permits; once it is exhausted
+        the remaining caller-supplied paths are not echoed and a top-level
+        ``truncated`` flag is set. The ``limits`` block reports
+        ``max_payload_chars``/``used_payload_chars``.
         """
+        if len(paths) > MAX_PATHS_PER_CALL:
+            raise ValueError(
+                f"At most {MAX_PATHS_PER_CALL} paths per call; got {len(paths)}."
+            )
+        for raw in paths:
+            if contains_surrogate_code_point(str(raw)):
+                # The requested path is echoed back in the response; a
+                # surrogate-containing path cannot be surfaced as a public
+                # reference, so refuse the whole call without echoing it.
+                raise ValueError("path is not representable as a public reference")
         total_limit = _bounded_int(
             max_chars,
             default=self.read_max_chars,
@@ -301,36 +504,55 @@ class ReadOnlyBridge:
         )
         per_file = max_chars_per_file or min(total_limit, 4000)
         per_file = _bounded_int(per_file, default=4000, minimum=1, maximum=total_limit)
-        results = []
+        results: list[dict[str, Any]] = []
         used = 0
+        truncated = False
         for raw in paths:
-            item: dict[str, Any] = {"path": str(raw)}
+            path_str = str(raw)
             remaining = total_limit - used
-            if remaining <= 0:
-                item.update({"ok": False, "error": "total read cap exhausted"})
-                results.append(item)
-                continue
+            # A caller-controlled path alone can consume the budget; reserve
+            # room for the item's allowance before reading content.
+            if remaining < PAYLOAD_ITEM_ALLOWANCE + len(path_str):
+                truncated = True
+                break
             try:
-                data = self.read_file(alias, str(raw), max_chars=min(per_file, remaining))
-                text = data["content"]
-                used += len(text)
-                item.update(
-                    {
-                        "ok": True,
-                        "ref": data["ref"],
-                        "content": text,
-                        "truncated": data["truncated"],
-                    }
+                data = self.read_file(
+                    alias, path_str, max_chars=min(per_file, remaining)
                 )
             except Exception as exc:  # per-file failures should not hide other files
-                item.update({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
-            results.append(item)
+                # Route through the shared classifier so a raw OS exception
+                # (which may embed an absolute path, an environment value, or a
+                # token) never reaches the caller inside the aggregate result.
+                code = classify_exception(exc).code
+                cost = PAYLOAD_ITEM_ALLOWANCE + len(path_str) + len(code)
+                if used + cost > total_limit:
+                    truncated = True
+                    break
+                used += cost
+                results.append({"ok": False, "path": path_str, "error": code})
+                continue
+            text = data["content"]
+            ref = data["ref"]
+            cost = PAYLOAD_ITEM_ALLOWANCE + len(path_str) + len(ref) + len(text)
+            if used + cost > total_limit:
+                truncated = True
+                break
+            used += cost
+            results.append(
+                {
+                    "ok": True,
+                    "path": path_str,
+                    "ref": ref,
+                    "content": text,
+                    "truncated": data["truncated"],
+                }
+            )
         return {
             "files": results,
+            "truncated": truncated,
             "limits": {
-                "max_chars": total_limit,
-                "used_chars": used,
-                "truncated": used >= total_limit,
+                "max_payload_chars": total_limit,
+                "used_payload_chars": used,
             },
         }
 
@@ -340,6 +562,7 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         info = {
             "ref": self.registry.public_ref(alias, rel),
             "relative_path": rel,
@@ -356,31 +579,45 @@ class ReadOnlyBridge:
                 stat.st_mtime, timezone.utc
             ).isoformat()
         if include_local_paths():
-            info["local_path"] = str(resolved)
+            local_path = _safe_local_path(resolved)
+            if local_path is not None:
+                info["local_path"] = local_path
         return info
 
     @staticmethod
-    def _render_document(path) -> str:
-        """Concatenate a document's blocks into citation-prefixed text."""
+    def _render_document(path, *, budget: int) -> tuple[str, bool]:
+        """Render a document's blocks into citation-prefixed text.
+
+        Stops accumulating once ``budget`` characters have been collected and
+        reports truncation, so the bridge never concatenates unlimited
+        extracted text (a parser library may still inspect the whole accepted
+        document internally).
+        """
         try:
             blocks = doc_parsers.extract_blocks(path)
         except Exception:
-            return ""
-        parts = []
+            return "", False
+        parts: list[str] = []
+        used = 0
+        truncated = False
         for block in blocks:
             loc = _block_location(block)
             text = block.get("text", "") or ""
-            parts.append(f"[{loc}] {text}" if loc else text)
-        return "\n\n".join(parts)
-
-    def _read_text_file(self, path: Path) -> str:
-        data = path.read_bytes()
-        if len(data) > self.max_file_bytes:
-            raise ValueError(
-                f"File exceeds configured search/read helper cap of "
-                f"{self.max_file_bytes} bytes."
-            )
-        return data.decode("utf-8", errors="replace")
+            piece = f"[{loc}] {text}" if loc else text
+            if used + len(piece) > budget:
+                room = budget - used
+                if room > 0:
+                    parts.append(piece[:room])
+                    used += room
+                truncated = True
+                break
+            parts.append(piece)
+            used += len(piece)
+        text = "\n\n".join(parts)
+        if len(text) > budget:
+            text = text[:budget]
+            truncated = True
+        return text, truncated
 
     def search(
         self,

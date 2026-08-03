@@ -20,6 +20,12 @@ Key ideas:
    local paths. OFF by default and always OFF in public mode; outputs expose
    alias-relative references only.
 
+4. ``allowed_origins()`` / ``allowed_hostnames()`` -- the browser-facing
+   allowlists used to reject DNS-rebinding attempts. The MCP HTTP transport
+   requires ``Origin`` validation on every request; binding to loopback is not a
+   substitute, because a hostile page can resolve its own hostname to
+   127.0.0.1 and reach this process through the operator's browser.
+
 The startup refusal check (:func:`assert_release_mode_safe`) blocks the most
 dangerous combinations before the server begins serving in public mode.
 """
@@ -28,9 +34,36 @@ from __future__ import annotations
 
 import os
 
+#: Hostnames that always denote this machine. Numeric forms are additionally
+#: recognised through :func:`ipaddress.ip_address(...).is_loopback`.
+LOOPBACK_HOSTNAMES = frozenset({"localhost", "127.0.0.1", "::1"})
+
 
 def _truthy(name: str) -> bool:
     return os.getenv(name, "").strip() in {"1", "true", "True", "yes", "on"}
+
+
+def _csv_env(name: str) -> frozenset[str]:
+    """Parse a comma-separated, case-insensitive allowlist from the environment."""
+    raw = os.getenv(name, "")
+    return frozenset(value.strip().lower() for value in raw.split(",") if value.strip())
+
+
+def allowed_origins() -> frozenset[str]:
+    """Extra acceptable ``Origin`` values, e.g. ``"https://app.example.com"``.
+
+    Matched exactly (scheme, host, and port must all agree), because an origin
+    is a security boundary rather than a hostname.
+    """
+    return _csv_env("BRIDGE_ALLOWED_ORIGINS")
+
+
+def allowed_hostnames() -> frozenset[str]:
+    """Extra acceptable ``Host`` header hostnames, e.g. ``"bridge.example.com"``.
+
+    Required in public mode, where no hostname is trusted implicitly.
+    """
+    return _csv_env("BRIDGE_ALLOWED_HOSTS")
 
 
 def public_mode_enabled() -> bool:
@@ -96,6 +129,23 @@ def release_mode_problems() -> list[str]:
             "web-facing output must expose alias-relative refs only."
         )
 
+    rate = os.getenv("BRIDGE_RATE_LIMIT_PER_MINUTE", "").strip()
+    if rate == "0":
+        problems.append(
+            "BRIDGE_RATE_LIMIT_PER_MINUTE=0 must not be set in public/tunnel "
+            "mode; an exposed bridge must have a finite rate limit."
+        )
+    elif rate:
+        try:
+            if int(rate) < 0:
+                problems.append(
+                    "BRIDGE_RATE_LIMIT_PER_MINUTE must be a non-negative integer."
+                )
+        except ValueError:
+            problems.append(
+                "BRIDGE_RATE_LIMIT_PER_MINUTE must be a non-negative integer."
+            )
+
     return problems
 
 
@@ -120,5 +170,7 @@ def startup_diagnostic() -> dict:
         "persistent_token_query_auth_allowed": persistent_token_query_auth_allowed(),
         "include_local_paths": include_local_paths(),
         "generic_call_remote_allowed": generic_call_remote_allowed(),
+        "origin_allowlist_configured": bool(allowed_origins()),
+        "host_allowlist_configured": bool(allowed_hostnames()),
         "problems": release_mode_problems(),
     }

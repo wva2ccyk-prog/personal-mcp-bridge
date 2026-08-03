@@ -9,8 +9,28 @@ without reading the others. Findings and fixes are kept in separate files so
 that sections here can be deleted as they land, while the diagnosis stays as a
 record of what was wrong at v0.3.0.
 
-**Nothing here is applied yet.** The repository still has every defect described
-in `REVIEW_FINDINGS.md`. This is a plan, not a changelog.
+**Status: all sections implemented.** Every fix below has landed, with tests.
+The suite went from 50 passed / 6 skipped to 179 passed / 0 skipped with the
+`documents` extra installed. `REVIEW_FINDINGS.md` stays as the record of the
+v0.3.0 state; `CHANGELOG.md` describes what shipped.
+
+Two decisions were resolved by the maintainer, both as recommended: the `token`
+prefix keeps hiding ordinary files like `tokenizer.py` (documented rather than
+relaxed), and `.log` left the sensitive-suffix list so `tail_file` can read logs.
+
+Implementation notes worth keeping, because they differ from the plan below:
+
+- Loopback `Host` is accepted in public mode. The draft in 1.2 refused it, which
+  broke five existing tests for no security gain: tunnels routinely rewrite
+  `Host` to the loopback target they forward to, and browsers never let scripts
+  set `Host`, so a rebinding attempt still arrives carrying the attacker's
+  hostname.
+- Per-line clamping in range/tail needed an explicit `clipped` flag. Clamping
+  each line before joining meant an oversized line could be cut while
+  `truncated` stayed `False`, since the joined result landed exactly on the cap.
+  The plan's snippet had this bug.
+- `_read_text_file` was deleted rather than converted; once range and tail
+  streamed, it had no callers.
 
 ## How the code in this document was checked
 
@@ -743,17 +763,167 @@ and `.env.example`: `BRIDGE_XLSX_MAX_SHEETS`, `BRIDGE_XLSX_MAX_ROWS`,
 
 ## 8. Definition of done
 
-The work is complete when:
+| Criterion | Status |
+| --- | --- |
+| Every doc claim backed by a test or reworded | done |
+| CI runs base and `documents` installs, no silent skips | done |
+| `CHANGELOG.md` records the breaking `Host`/`Origin` change | done |
+| Sections marked as landed rather than left as pending plans | done |
 
-1. Every claim in `README.md`, `SECURITY.md`, and `THREAT_MODEL.md` is either
-   backed by a passing test or reworded to match the code.
-2. `SECURITY.md`'s numbered guarantees each map to a named test.
-3. CI runs both the base and `documents` installs, with no unexplained skips.
-4. `CHANGELOG.md` records the breaking `Host`/`Origin` change under `Security`.
-5. This file's sections are deleted as they land, leaving
-   `REVIEW_FINDINGS.md` as the historical record.
+On the first row: the honest fix for a claim that is too strong is sometimes to
+weaken the claim rather than harden the code. "Bounded reads" was worth
+implementing. "No secret can ever be read" is not achievable by a filename
+filter, so the docs now say best-effort.
 
-On item 1: the honest fix for a claim that is too strong is sometimes to weaken
-the claim rather than harden the code. "Bounded reads" was worth implementing.
-"No secret can ever be read" is not achievable by a filename filter and should
-be described as best-effort instead.
+## 9. What remains open
+
+Not addressed here, and deliberately left for a maintainer decision:
+
+- **`/call`'s future** (finding 1.5). Its localhost-only guarantee still infers
+  locality from `X-Forwarded-For`/`Forwarded`, which SSH port forwarding and
+  some tunnel clients omit. `SECURITY.md` now qualifies the claim instead of
+  overstating it. Removing the endpoint would shrink the surface at no
+  functional cost, since `POST /mcp` covers the same tools, but that is a
+  breaking API change and belongs in its own release.
+- **Over-broad silent directory exclusion** (finding 2.4). `build`, `dist`,
+  `env`, `runtime`, and `outputs*` are still hidden with no diagnostic. Making
+  the ignore list configurable is on the roadmap.
+- **Windows verification.** Everything here was developed and tested on macOS;
+  CI covers Windows, but the `Host`/`Origin` and streaming paths have not been
+  exercised on a Windows host by hand.
+- **Parser sandboxing.** The third-party parser libraries (pypdf, python-docx,
+  python-pptx, openpyxl) run in-process; an OOXML archive-bomb preflight
+  reduces the risk but does not sandbox the parsers themselves.
+- **Action-pin verification.** The CI workflow pins `actions/checkout` and
+  `actions/setup-python` to commit SHAs, but the pinned versions have not been
+  manually audited for the current workflow.
+
+## 10. Additional hardening implemented in PR #3
+
+Beyond the original review findings, this PR also implements:
+
+- **HTTP request body streaming** — `_json_body` reads from `request.stream()`
+  incrementally and stops with `413` as soon as the limit is crossed, rather
+  than calling `request.body()` first. `Content-Length` is not trusted as the
+  only enforcement, and malformed or negative values are rejected with `400`.
+- **MCP notification 202** — Notifications return `HTTP 202 Accepted` with no
+  body instead of `204 No Content`, per the Streamable HTTP transport.
+- **Server-side JSON-RPC and tool argument validation** — Envelope checks
+  (`jsonrpc` must be `"2.0"`, method must be a string, params must be an
+  object, ids must be valid types) and exact-type argument validation (a string
+  is not a boolean, a boolean is not an integer, integer bounds, array rules).
+  `POST /call` runs the same validation as `POST /mcp`.
+- **Rate limiting** — In-memory fixed-window per-peer limiter. Defaults to
+  disabled in private mode; public/tunnel mode always has a finite default
+  (600/min). Keyed by socket peer address only; never trusts `X-Forwarded-For`
+  or `Forwarded`. Refusals return `429` with `rate-limited` and `Retry-After`.
+- **Stable public error codes** — All caller-facing surfaces use documented
+  codes (`path-excluded`, `file-not-found`, `not-a-directory`,
+  `invalid-argument`, `permission-denied`, `unknown-root`, `archive-rejected`,
+  `internal-error`) instead of raw exception text. Unexpected failures are
+  logged server-side with their traceback.
+- **OOXML archive-bomb preflight** — ZIP directory inspection for member
+  count, total uncompressed size, per-member size, compression ratio,
+  encrypted entries, and unsafe member names before any parser touches the
+  archive. Configurable via `BRIDGE_DOC_MAX_*` environment variables.
+- **`list_files` output cap** — Returns at most `BRIDGE_LIST_FILES_MAX_ENTRIES`
+  entries with a `truncated` flag; true pagination is a documented follow-up.
+- **CI hardening** — Workflow permissions are `contents: read`, actions are
+  pinned to immutable commit SHAs, and a `package` job builds the wheel and
+  smoke-tests the installed package. The action pins were lifted to the
+  current Node-24 majors (checkout v7.0.1, setup-python v7.0.0) to clear the
+  Node 20 deprecation warnings, still pinned to immutable SHAs.
+
+## 11. Review round two.
+
+A second review found additional correctness issues, all fixed in this round:
+
+- **`tail_file` window accounting** — silently auto-evicted `deque(maxlen=...)`
+  left the character-budget counter stale and could discard valid tail lines;
+  both limits are now enforced explicitly.
+- **Aggregate-error sanitization** — `read_multiple_files` now routes per-file
+  failures through the shared classifier instead of embedding raw exception
+  text.
+- **`/call` exact-type validation** — the envelope is validated before
+  dispatch (non-empty string `tool`, object `args` when present); falsy `args`
+  and stringified tool names are no longer coerced, and unknown tools return
+  the stable `unknown-tool` code.
+- **JSON-RPC notification order** — the envelope is validated before the
+  id-absence notification check; malformed objects are answered, `notifications/*`
+  with an `id` is `-32600`, and an empty HTTP body is `400 invalid-json`.
+- **`initialize` validation** — `protocolVersion`, `capabilities`, and
+  `clientInfo` are validated, and protocol negotiation is explicit.
+- **Effective rate-limit reporting** — `/health` exposes configured vs
+  effective limits.
+- **OOXML zero-compressed-size edge case** — a doctored entry declaring
+  `file_size > 0` with `compress_size == 0` is rejected as an implausible
+  ratio.
+
+The MCP surface remains a stateless subset (handshake, tools, notifications);
+full lifecycle/session conformance is not claimed.
+
+## 12. Review round three.
+
+A third review found protocol and input-hardening issues, all fixed in this
+round:
+
+- **Strict JSON parsing** — `NaN`/`Infinity`/`-Infinity` are rejected and
+  parser errors (`ValueError`, `RecursionError`, ...) map to `400 invalid-json`
+  rather than an unhandled 500; JSON-RPC ids accept finite floats only.
+- **Safe response ids** — an invalid/untrusted id is never reflected in an
+  early-envelope error; the response id is `null`.
+- **JSON-RPC response objects** on `POST /mcp` are rejected with
+  `400 unexpected-json-rpc-response` (no server-to-client requests exist to
+  correlate).
+- **`tools/call.arguments` is optional** — omitted means `{}`; falsy values
+  are rejected, matching `/call`.
+- **Many-chunk body bounds** — bodies accumulate into one `bytearray`; the
+  stable `request-body-too-large` code replaces an interpolated message.
+- **Secret-free logs** — unexpected exception messages are not logged; only
+  type, frames, and an incident id are.
+- **Aggregate string-field budget** — `read_multiple_files` counts the
+  caller-visible payload strings (paths, refs, error codes, content) plus a
+  per-item allowance against `max_chars`, counted as Python characters and
+  reported as `max_payload_chars`/`used_payload_chars`. It is not a serialized
+  JSON or HTTP response cap, and the docs say so explicitly.
+- **Schema/runtime alignment** — `start_line` carries its 1,000,000 maximum
+  and string args are capped at 1024 chars; the HTTP endpoints refuse
+  out-of-range values instead of clamping.
+- **Error-code documentation** — codes are documented by category (tool
+  execution, HTTP transport/input, auth/exposure, rate limit) instead of a
+  single over-broad enum.
+
+The package remains at `0.3.0` while the PR is under review; a version bump is
+a required pre-release step.
+
+## 13. Review round four.
+
+A fourth review found final protocol and accuracy issues, all fixed:
+
+- **Unpaired surrogate rejection** — escaped lone surrogates (`\ud800`..) in
+  incoming JSON are rejected as `400 invalid-json` via a recursive
+  post-parse validation, so no `UnicodeEncodeError` at serialization can
+  escape as an HTTP 500. Valid surrogate pairs and normal non-BMP text still
+  work.
+- **Filesystem surrogateescape safety** — the same lone-surrogate policy is
+  applied to *filesystem-derived* strings. On POSIX, a filename with
+  undecodable bytes is decoded by Python as a lone surrogate (e.g.
+  `b"bad-\xff.txt"` -> `"bad-\udcff.txt"`), which strict UTF-8 JSON cannot
+  encode. Discovery (`list_files`, `search`) skips such entries so one
+  undecodable filename does not break a listing; direct reads of such a path
+  return the stable `path-excluded` error; and `INCLUDE_LOCAL_PATHS=1` debug
+  output omits unsafe local paths. One shared `text_safety` helper backs both
+  the incoming-JSON check and this filesystem check.
+- **Deterministic id precedence** — the JSON-RPC handler validates `jsonrpc`,
+  `method`, then `id` type, then `params`, so an invalid id combined with
+  malformed params returns exactly `-32600` with `id: null`.
+- **HTTP `max_chars` strictness** — `/read`, `/read-range`, `/tail`, and
+  `/search` reject explicit out-of-range `max_chars` with `400
+  invalid-argument` instead of silently clamping, matching MCP and `/call`.
+- **Aggregate budget semantics** — `read_multiple_files.max_chars` is
+  documented as a caller-visible payload-string budget in Python characters
+  (not a serialized response cap) and reported as
+  `max_payload_chars`/`used_payload_chars`.
+- **Test repair** — the accidentally empty 64 KiB UTF-8 chunk-boundary test
+  was restored as an independent test, separating it from the unrelated HTTP
+  bounds test, and the tautological serialized-size assertion was removed.

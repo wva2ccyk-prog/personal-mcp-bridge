@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import os
 from pathlib import Path
 
 import pytest
@@ -92,8 +93,26 @@ def test_search_finds_term_in_docx_with_loc(tmp_path: Path):
     assert matches[0].loc == "Q1 Report"
     assert "budget" in matches[0].text
 
+def test_document_output_is_bounded_by_max_chars(tmp_path: Path):
+    """Extraction stops accumulating once the character budget is exhausted."""
+    pytest.importorskip("openpyxl")
+    from openpyxl import Workbook
 
-def test_corrupt_xlsx_is_skipped_not_raised(tmp_path: Path):
+    registry, root = _doc_registry(tmp_path)
+    wb = Workbook()
+    ws = wb.active
+    for i in range(200):
+        ws.append([f"row {i} content"])
+    wb.save(root / "wide.xlsx")
+
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_file("docs", "wide.xlsx", max_chars=100)
+    assert len(out["content"]) <= 100
+    assert out["truncated"] is True
+
+
+
+def test_corrupt_xlsx_is_refused_by_preflight(tmp_path: Path):
     pytest.importorskip("openpyxl")
 
     registry, root = _doc_registry(tmp_path)
@@ -101,10 +120,10 @@ def test_corrupt_xlsx_is_skipped_not_raised(tmp_path: Path):
     (root / "good.txt").write_text("budget notes\n", "utf-8")
 
     bridge = ReadOnlyBridge(registry)
-    out = bridge.read_file("docs", "bad.xlsx")
-    assert out["content"] == ""
-    assert out["truncated"] is False
-    assert out["bytes"] == 0
+    # A file that is not a valid ZIP is rejected up front rather than handed
+    # to the parser as an empty document.
+    with pytest.raises(ValueError, match="invalid-zip"):
+        bridge.read_file("docs", "bad.xlsx")
 
     # A broken document file must not prevent search from covering the rest
     # of the root.
@@ -113,16 +132,15 @@ def test_corrupt_xlsx_is_skipped_not_raised(tmp_path: Path):
     assert refs == {"docs/good.txt"}
 
 
-def test_empty_docx_is_skipped_not_raised(tmp_path: Path):
+def test_empty_docx_is_refused_by_preflight(tmp_path: Path):
     pytest.importorskip("docx")
 
     registry, root = _doc_registry(tmp_path)
     (root / "empty.docx").write_bytes(b"")
 
     bridge = ReadOnlyBridge(registry)
-    out = bridge.read_file("docs", "empty.docx")
-    assert out["content"] == ""
-    assert out["truncated"] is False
+    with pytest.raises(ValueError, match="invalid-zip"):
+        bridge.read_file("docs", "empty.docx")
 
     result = bridge.search("docs", "anything")
     assert result.matches == []
@@ -153,3 +171,47 @@ def test_plain_text_read_and_search_unchanged(registry):
     assert "notes/welcome.md" in refs
     # Text-file matches carry no loc.
     assert all(m.loc is None for m in result.matches)
+
+
+# --------------------------------------------------------------------------- #
+# Always-available formats
+# --------------------------------------------------------------------------- #
+
+
+def test_html_extraction_needs_no_optional_dependency(tmp_path: Path):
+    """`.html` is advertised as always supported.
+
+    The only implementation used to be BeautifulSoup, which is not a declared
+    dependency, and the ImportError was swallowed, so HTML silently yielded
+    nothing. A stdlib fallback now backs the claim.
+    """
+    page = tmp_path / "report.html"
+    page.write_text(
+        "<html><head><style>body{color:red}</style></head>"
+        "<body><h1>Budget</h1><script>steal()</script>"
+        "<p>Q1 total is 42</p></body></html>",
+        "utf-8",
+    )
+    text = "\n".join(block["text"] for block in doc_parsers.extract_blocks(page))
+    assert "Budget" in text
+    assert "Q1 total is 42" in text
+    # Non-content tags must not leak into the extracted text.
+    assert "steal()" not in text
+    assert "color:red" not in text
+
+
+def test_html_is_reported_as_supported():
+    assert {".html", ".htm"} <= doc_parsers.supported_extensions()
+
+
+@pytest.mark.skipif(
+    not os.getenv("BRIDGE_REQUIRE_DOCUMENTS"),
+    reason="only enforced by the documents CI job",
+)
+def test_document_extras_are_installed():
+    """Guards against the document tests silently skipping in CI again.
+
+    All six used to skip on every run, so the advertised PDF/DOCX/PPTX/XLSX
+    support had no coverage at all.
+    """
+    assert {".pdf", ".docx", ".pptx", ".xlsx"} <= doc_parsers.supported_extensions()
