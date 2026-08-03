@@ -491,17 +491,25 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
         payload = await _json_body(request, settings.http_max_body_bytes)
         if isinstance(payload, JSONResponse):
             return payload
+        # Exact-type validation, mirroring the MCP surface: no str()/bool()
+        # coercion of the tool name and no `or {}` collapsing of falsy args.
         tool = payload.get("tool")
-        args = payload.get("args") or {}
+        if not isinstance(tool, str) or not tool:
+            return JSONResponse({"error": "invalid-argument"}, status_code=400)
+        if "args" not in payload:
+            args: dict[str, Any] = {}
+        else:
+            args = payload["args"]
         if not isinstance(args, dict):
-            return JSONResponse({"error": "args-object-required"}, status_code=400)
+            return JSONResponse({"error": "invalid-argument"}, status_code=400)
         try:
-            response = _dispatch_read(str(tool), args)
+            response = _dispatch_read(tool, args)
             if response is not None:
                 return response
         except Exception as exc:
             return _handle_bridge_error(exc)
-        return JSONResponse({"error": f"unknown-tool: {tool}"}, status_code=400)
+        # Stable code only; never interpolate the caller-supplied tool value.
+        return JSONResponse({"error": "unknown-tool"}, status_code=400)
 
     async def mcp_read(request: Request) -> Response:
         ok, reason = _authorized(request)

@@ -200,3 +200,129 @@ def test_json_rpc_internal_error_hides_paths_and_token(
     text = str(response)
     assert str(root) not in text and FAKE_TOKEN not in text and str(tmp) not in text
     assert FAKE_TOKEN in caplog.text
+
+# --------------------------------------------------------------------------- #
+# read_multiple_files: aggregate results are sanitized per file
+# --------------------------------------------------------------------------- #
+
+
+def _patch_read_file(monkeypatch, exc: Exception):
+    def boom(*_args, **_kwargs):
+        raise exc
+
+    monkeypatch.setattr(ReadOnlyBridge, "read_file", boom)
+
+
+def test_read_multiple_files_sanitizes_unexpected_errors(
+    registry, sample_root: Path, tmp_path: Path, caplog
+):
+    """A raw exception inside the aggregate result must be replaced by the
+    stable code; the detail goes to the server log."""
+    root = sample_root
+    tmp = tmp_path / "scratch"
+    monkeypatch = pytest.MonkeyPatch()
+    _patch_read_file(monkeypatch, RuntimeError(_boom_message(root, tmp)))
+    try:
+        with caplog.at_level(logging.ERROR):
+            out = ReadOnlyBridge(registry).read_multiple_files(
+                "notes", ["welcome.md", "todo.txt"]
+            )
+    finally:
+        monkeypatch.undo()
+
+    assert all(item["ok"] is False for item in out["files"])
+    for item in out["files"]:
+        assert item["error"] == "internal-error"
+        text = str(item)
+        assert str(root) not in text
+        assert FAKE_TOKEN not in text
+        assert str(tmp) not in text
+    assert FAKE_TOKEN in caplog.text
+
+
+def test_mcp_read_multiple_files_sanitizes_unexpected_errors(
+    registry, sample_root: Path, tmp_path: Path, caplog
+):
+    root = sample_root
+    tmp = tmp_path / "scratch"
+    monkeypatch = pytest.MonkeyPatch()
+    _patch_read_file(monkeypatch, RuntimeError(_boom_message(root, tmp)))
+    try:
+        with caplog.at_level(logging.ERROR):
+            response = handle_json_rpc(
+                ReadOnlyBridge(registry),
+                {
+                    "jsonrpc": "2.0",
+                    "id": 1,
+                    "method": "tools/call",
+                    "params": {
+                        "name": "read_multiple_files",
+                        "arguments": {"root": "notes", "paths": ["welcome.md"]},
+                    },
+                },
+            )
+    finally:
+        monkeypatch.undo()
+
+    text = response["result"]["structuredContent"]["files"][0]["error"]
+    assert "isError" not in response["result"]
+    assert text == "internal-error"
+    assert str(root) not in str(response) and FAKE_TOKEN not in str(response)
+    assert str(tmp) not in str(response)
+    assert FAKE_TOKEN in caplog.text
+
+
+def test_call_read_multiple_files_sanitizes_unexpected_errors(
+    registry, sample_root: Path, tmp_path: Path, caplog
+):
+    root = sample_root
+    tmp = tmp_path / "scratch"
+    monkeypatch = pytest.MonkeyPatch()
+    _patch_read_file(monkeypatch, RuntimeError(_boom_message(root, tmp)))
+    try:
+        with caplog.at_level(logging.ERROR):
+            response = _client(registry).post(
+                "/call",
+                json={
+                    "tool": "read_multiple_files",
+                    "args": {"root": "notes", "paths": ["welcome.md"]},
+                },
+            )
+    finally:
+        monkeypatch.undo()
+
+    assert response.status_code == 200
+    body = response.json()
+    assert body["files"][0]["ok"] is False
+    assert body["files"][0]["error"] == "internal-error"
+    assert str(root) not in response.text and FAKE_TOKEN not in response.text
+    assert str(tmp) not in response.text
+    assert FAKE_TOKEN in caplog.text
+
+
+@pytest.mark.parametrize(
+    ("alias", "paths", "expected_code"),
+    [
+        ("notes", ["nope.md"], "file-not-found"),
+        ("notes", [".env"], "path-excluded"),
+        ("nope", ["welcome.md"], "unknown-root"),
+    ],
+)
+def test_read_multiple_files_known_failures_use_stable_codes(
+    registry, alias, paths, expected_code
+):
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files(alias, paths)
+    assert out["files"][0]["ok"] is False
+    assert out["files"][0]["error"] == expected_code
+
+
+def test_read_multiple_files_permission_error_is_stable(registry):
+    monkeypatch = pytest.MonkeyPatch()
+    _patch_read_file(monkeypatch, PermissionError("permission denied"))
+    try:
+        out = ReadOnlyBridge(registry).read_multiple_files("notes", ["welcome.md"])
+    finally:
+        monkeypatch.undo()
+    assert out["files"][0]["ok"] is False
+    assert out["files"][0]["error"] == "permission-denied"

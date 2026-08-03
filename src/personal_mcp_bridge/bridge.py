@@ -20,6 +20,7 @@ from typing import Any
 
 from . import doc_parsers
 from .config import BridgeSettings, load_settings
+from .errors import classify_exception
 from .fs_safety import (
     assert_public_path_allowed,
     is_ignored_rel_path,
@@ -456,7 +457,10 @@ class ReadOnlyBridge:
                     }
                 )
             except Exception as exc:  # per-file failures should not hide other files
-                item.update({"ok": False, "error": f"{type(exc).__name__}: {exc}"})
+                # Route through the shared classifier so a raw OS exception
+                # (which may embed an absolute path, an environment value, or a
+                # token) never reaches the caller inside the aggregate result.
+                item.update({"ok": False, "error": classify_exception(exc).code})
             results.append(item)
         return {
             "files": results,
