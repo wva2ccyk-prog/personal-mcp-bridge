@@ -378,3 +378,56 @@ def test_initialize_response_includes_server_name_and_version(registry):
     assert result["serverInfo"]["name"]
     assert isinstance(result["serverInfo"]["version"], str)
     assert result["serverInfo"]["version"]
+
+
+# --------------------------------------------------------------------------- #
+# Safe response id: invalid ids are never reflected in early errors
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("bad_id", "envelope"),
+    [
+        (True, {}),  # missing jsonrpc
+        (False, {"jsonrpc": "9.9"}),
+        ([], {}),
+        ({}, {}),
+        ([1], {}),
+        ({"secret": "value"}, {"jsonrpc": "1.0"}),
+        (float("nan"), {"jsonrpc": "1.0"}),
+        (float("inf"), {"jsonrpc": "1.0"}),
+        (float("-inf"), {"jsonrpc": "1.0"}),
+    ],
+)
+def test_invalid_id_is_never_reflected_in_early_errors(registry, bad_id, envelope):
+    """Combined-invalidity cases: whatever envelope error fires first, the
+    response id must be null - never the invalid/untrusted value."""
+    bridge = ReadOnlyBridge(registry)
+    request = {"id": bad_id, "method": "tools/list", **envelope}
+    response = handle_json_rpc(bridge, request)
+    assert response["error"]["code"] == -32600
+    assert response["id"] is None
+    text = str(response)
+    if isinstance(bad_id, dict):
+        assert "secret" not in text
+
+
+@pytest.mark.parametrize(
+    "bad_id",
+    [True, False, [], {}, [1], {"secret": "value"}, float("nan"), float("inf"), float("-inf")],
+)
+def test_invalid_id_with_each_envelope_error_uses_null_id(registry, bad_id):
+    bridge = ReadOnlyBridge(registry)
+    cases = [
+        {"jsonrpc": "1.0", "id": bad_id, "method": "tools/list"},  # wrong jsonrpc
+        {"id": bad_id, "method": 42},  # non-string method
+        {"id": bad_id},  # missing method
+        {"jsonrpc": "2.0", "id": bad_id, "method": "tools/list", "params": "x"},  # non-object params
+    ]
+    for request in cases:
+        response = handle_json_rpc(bridge, request)
+        assert response["error"]["code"] in (-32600, -32602)
+        assert response["id"] is None
+
+
+# --------------------------------------------------------------------------- #

@@ -78,7 +78,7 @@ def test_oversized_body_with_content_length_is_413_without_reading(registry):
         _post_asgi(app, [b"{}"], headers=[(b"content-length", b"99999999")])
     )
     assert status == 413
-    assert json_module.loads(body)["error"].startswith("request body exceeds")
+    assert json_module.loads(body)["error"] == "request-body-too-large"
 
 
 def test_negative_content_length_is_rejected(registry):
@@ -111,7 +111,7 @@ def test_oversized_body_without_content_length_is_413(registry):
         _post_asgi(app, [json_module.dumps(huge).encode()]),
     )
     assert status == 413
-    assert json_module.loads(body)["error"].startswith("request body exceeds")
+    assert json_module.loads(body)["error"] == "request-body-too-large"
 
 
 def test_chunked_delivery_crossing_the_limit_is_413(registry):

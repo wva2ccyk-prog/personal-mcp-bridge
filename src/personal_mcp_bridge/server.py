@@ -301,6 +301,15 @@ def _handle_bridge_error(exc: Exception) -> JSONResponse:
     return JSONResponse({"error": err.code}, status_code=err.status)
 
 
+def _reject_json_constant(value: str) -> None:
+    """Reject NaN / Infinity / -Infinity in JSON input.
+
+    Python's ``json.loads`` accepts these non-standard constants by default;
+    a JSON-RPC id typed as a float must be finite, so they are refused here.
+    """
+    raise ValueError(f"non-finite JSON number: {value}")
+
+
 async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | JSONResponse:
     """Read and parse a JSON request body, bounded by ``max_body_bytes``.
 
@@ -319,31 +328,42 @@ async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | 
             return JSONResponse({"error": "invalid-content-length"}, status_code=400)
         if declared > max_body_bytes:
             return JSONResponse(
-                {"error": f"request body exceeds {max_body_bytes} bytes"},
+                {"error": "request-body-too-large"},
                 status_code=413,
             )
 
-    chunks: list[bytes] = []
-    total = 0
+    # Accumulate into one bounded mutable buffer: a request split into many
+    # tiny chunks must not allocate a large list of per-chunk bytes objects
+    # plus a complete join copy on top of the buffer.
+    body = bytearray()
     async for chunk in request.stream():
         if not chunk:
             continue
-        if total + len(chunk) > max_body_bytes:
+        if len(body) + len(chunk) > max_body_bytes:
             # Crossed the limit: refuse without decoding what was received.
             return JSONResponse(
-                {"error": f"request body exceeds {max_body_bytes} bytes"},
+                {"error": "request-body-too-large"},
                 status_code=413,
             )
-        chunks.append(chunk)
-        total += len(chunk)
-    body = b"".join(chunks)
+        body.extend(chunk)
     if not body:
         # An empty body is not valid JSON and not a notification; it gets a
         # plain HTTP 400, never 202.
         return JSONResponse({"error": "invalid-json"}, status_code=400)
     try:
-        payload = json.loads(body.decode("utf-8"))
-    except (UnicodeDecodeError, json.JSONDecodeError):
+        payload = json.loads(
+            body.decode("utf-8"),
+            parse_constant=_reject_json_constant,
+        )
+    except (
+        UnicodeDecodeError,
+        json.JSONDecodeError,
+        ValueError,
+        RecursionError,
+    ):
+        # Malformed input must never produce an unhandled HTTP 500: NaN /
+        # Infinity (parse_constant), huge/overflowing numbers, and deeply
+        # nested structures all map to a clean 400.
         return JSONResponse({"error": "invalid-json"}, status_code=400)
     if not isinstance(payload, dict):
         return JSONResponse({"error": "json-object-required"}, status_code=400)

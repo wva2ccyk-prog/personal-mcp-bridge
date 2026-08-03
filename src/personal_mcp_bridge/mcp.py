@@ -19,6 +19,7 @@ to, hides them from the model and misreports a caller mistake as a server bug.
 from __future__ import annotations
 
 import json
+import math
 from typing import Any
 
 from .bridge import ReadOnlyBridge, SearchResult
@@ -201,16 +202,20 @@ def _search_payload(result: SearchResult) -> dict[str, Any]:
 
 
 def _valid_json_rpc_id(value: Any) -> bool:
-    """JSON-RPC ids may be strings, numbers, or null - never booleans.
+    """JSON-RPC ids may be strings, finite numbers, or null - never booleans.
 
     ``bool`` is rejected even though it subclasses ``int``: JSON has no boolean
     number type, and accepting it would silently coerce ``true`` into ``1``.
+    A non-finite float (NaN/Infinity/-Infinity) is not a valid JSON number and
+    must not be reflected in a response id.
     """
     if value is None:
         return True
     if isinstance(value, bool):
         return False
-    return isinstance(value, (str, int, float))
+    if isinstance(value, float):
+        return math.isfinite(value)
+    return isinstance(value, (str, int))
 
 
 def tool_schema_by_name(name: str, read_max_chars: int) -> dict[str, Any] | None:
@@ -390,7 +395,13 @@ def handle_json_rpc(
         return _json_rpc_error(
             None, -32600, "invalid-request: payload must be an object"
         )
-    request_id = request.get("id")
+    method = request.get("method")
+    has_id = "id" in request
+    raw_id = request.get("id")
+    # Only a *valid* id may be reflected in a response. An invalid or untrusted
+    # id (object, array, boolean, non-finite float) is never echoed, so every
+    # early-envelope error below uses this safe value instead of raw_id.
+    request_id = raw_id if (has_id and _valid_json_rpc_id(raw_id)) else None
 
     # 1. Envelope validation happens first, so malformed objects are answered
     #    with errors instead of being swallowed as "notifications".
@@ -398,7 +409,6 @@ def handle_json_rpc(
         return _json_rpc_error(
             request_id, -32600, "invalid-request: jsonrpc must be '2.0'"
         )
-    method = request.get("method")
     if not isinstance(method, str) or not method:
         return _json_rpc_error(
             request_id, -32600, "invalid-request: method must be a string"
@@ -409,13 +419,13 @@ def handle_json_rpc(
             request_id, -32602, "invalid-params: params must be an object"
         )
     params = params or {}
-    if "id" in request and not _valid_json_rpc_id(request_id):
+    if has_id and not _valid_json_rpc_id(raw_id):
         # JSON-RPC: when the id itself cannot be detected, the response id is
         # null rather than an echo of the invalid value.
         return _json_rpc_error(None, -32600, "invalid-request: unsupported id type")
 
     # 2. Only now is a request without an id classified as a notification.
-    if "id" not in request:
+    if not has_id:
         return None
     if str(method).startswith("notifications/"):
         # A notification-only method with an id is not a valid request.
