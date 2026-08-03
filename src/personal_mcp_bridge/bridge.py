@@ -11,6 +11,7 @@ the bridge is read-only by design.
 
 from __future__ import annotations
 
+import heapq
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -45,6 +46,10 @@ TEXT_EXTS = {
 # install has none of them, so read_file/search fall back to being blind to
 # these extensions rather than erroring.
 DOCUMENT_EXTS = {".pdf", ".docx", ".pptx", ".xlsx"}
+#: ZIP-based OOXML formats, which get archive-bomb preflight before any parser
+#: touches them. PDF is not a ZIP container and stays under the plain
+#: document file-size limit.
+OOXML_EXTS = {".docx", ".pptx", ".xlsx"}
 
 
 def _block_location(block: dict) -> str | None:
@@ -129,6 +134,8 @@ class ReadOnlyBridge:
         )
         self.read_max_chars = self.settings.read_max_chars
         self.doc_max_file_bytes = self.settings.doc_max_file_bytes
+        self.doc_preflight = self.settings.doc_preflight
+        self.list_files_max_entries = self.settings.list_files_max_entries
 
     def list_roots(self) -> dict:
         """List allowlisted roots as public aliases.
@@ -149,7 +156,11 @@ class ReadOnlyBridge:
         """List immediate children of an allowlisted directory.
 
         Secret/runtime/cache/generated children are skipped so they are never
-        surfaced to a listing caller.
+        surfaced to a listing caller. Output is capped at
+        ``list_files_max_entries`` entries with a ``truncated`` flag; only the
+        top ``max_entries`` (by case-insensitive name) are materialised, so
+        memory stays proportional to the returned slice rather than the
+        directory size.
         """
         root = self.registry.root_path(alias)
         resolved = self.registry.resolve(alias, rel_path)
@@ -158,31 +169,41 @@ class ReadOnlyBridge:
             assert_public_path_allowed(rel_dir)
         if not resolved.is_dir():
             raise NotADirectoryError(f"Not a directory: {alias}/{rel_path}")
-        files = []
-        for child in sorted(resolved.iterdir(), key=lambda p: p.name.lower()):
-            try:
-                if child.is_symlink():
+        max_entries = self.list_files_max_entries
+        seen = 0
+
+        def _child_items():
+            nonlocal seen
+            for child in resolved.iterdir():
+                try:
+                    if child.is_symlink():
+                        continue
+                    actual = child.resolve()
+                    actual.relative_to(root)
+                except (OSError, RuntimeError, ValueError):
                     continue
-                actual = child.resolve()
-                actual.relative_to(root)
-            except (OSError, RuntimeError, ValueError):
-                continue
-            rel = actual.relative_to(root).as_posix()
-            if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
-                continue
-            item = {
-                "name": child.name,
-                "ref": self.registry.public_ref(alias, rel),
-                "relative_path": rel,
-                "is_dir": actual.is_dir(),
-                "size": actual.stat().st_size if actual.is_file() else None,
-            }
-            if include_local_paths():
-                item["local_path"] = str(actual)
-            files.append(item)
+                rel = actual.relative_to(root).as_posix()
+                if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
+                    continue
+                item = {
+                    "name": child.name,
+                    "ref": self.registry.public_ref(alias, rel),
+                    "relative_path": rel,
+                    "is_dir": actual.is_dir(),
+                    "size": actual.stat().st_size if actual.is_file() else None,
+                }
+                if include_local_paths():
+                    item["local_path"] = str(actual)
+                seen += 1
+                yield item
+
+        files = heapq.nsmallest(
+            max_entries, _child_items(), key=lambda item: (item["name"].lower(), item["name"])
+        )
         return {
             "ref": self.registry.public_ref(alias, rel_dir),
             "files": files,
+            "truncated": seen > max_entries,
         }
 
     def read_file(self, alias: str, rel_path: str, *, max_chars: int | None = None) -> dict:
@@ -202,6 +223,12 @@ class ReadOnlyBridge:
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         ext = resolved.suffix.lower()
+        limit = _bounded_int(
+            max_chars,
+            default=self.read_max_chars,
+            minimum=1,
+            maximum=self.read_max_chars,
+        )
         if ext in DOCUMENT_EXTS and ext in doc_parsers.supported_extensions():
             # Parser libraries read the whole file themselves, so the only
             # available bound is to refuse an oversized document up front.
@@ -210,21 +237,22 @@ class ReadOnlyBridge:
                 raise ValueError(
                     f"Document exceeds the {self.doc_max_file_bytes} byte parse cap."
                 )
-            data = self._render_document(resolved).encode("utf-8")
-            truncated = len(data) > self.max_read_bytes
-            if truncated:
+            if ext in OOXML_EXTS:
+                # Archive-bomb preflight: the ZIP directory is inspected and
+                # suspicious archives are refused before any parser runs.
+                doc_parsers.preflight(resolved, self.doc_preflight)
+            # Extraction stops accumulating once the character budget is
+            # exhausted, so the bridge never concatenates unbounded output.
+            text, doc_truncated = self._render_document(resolved, budget=limit)
+            data = text.encode("utf-8")
+            truncated = doc_truncated or len(data) > self.max_read_bytes
+            if len(data) > self.max_read_bytes:
                 data = data[: self.max_read_bytes]
         else:
             data, truncated = _read_bounded_bytes(resolved, self.max_read_bytes)
         # Cutting mid-sequence is safe: the decode below replaces the partial
         # bytes with U+FFFD rather than raising.
         text = data.decode("utf-8", errors="replace")
-        limit = _bounded_int(
-            max_chars,
-            default=self.read_max_chars,
-            minimum=1,
-            maximum=self.read_max_chars,
-        )
         text, char_truncated = _clamp_text(text, limit)
         result = {
             "ref": self.registry.public_ref(alias, rel),
@@ -452,18 +480,39 @@ class ReadOnlyBridge:
         return info
 
     @staticmethod
-    def _render_document(path) -> str:
-        """Concatenate a document's blocks into citation-prefixed text."""
+    def _render_document(path, *, budget: int) -> tuple[str, bool]:
+        """Render a document's blocks into citation-prefixed text.
+
+        Stops accumulating once ``budget`` characters have been collected and
+        reports truncation, so the bridge never concatenates unlimited
+        extracted text (a parser library may still inspect the whole accepted
+        document internally).
+        """
         try:
             blocks = doc_parsers.extract_blocks(path)
         except Exception:
-            return ""
-        parts = []
+            return "", False
+        parts: list[str] = []
+        used = 0
+        truncated = False
         for block in blocks:
             loc = _block_location(block)
             text = block.get("text", "") or ""
-            parts.append(f"[{loc}] {text}" if loc else text)
-        return "\n\n".join(parts)
+            piece = f"[{loc}] {text}" if loc else text
+            if used + len(piece) > budget:
+                room = budget - used
+                if room > 0:
+                    parts.append(piece[:room])
+                    used += room
+                truncated = True
+                break
+            parts.append(piece)
+            used += len(piece)
+        text = "\n\n".join(parts)
+        if len(text) > budget:
+            text = text[:budget]
+            truncated = True
+        return text, truncated
 
     def search(
         self,

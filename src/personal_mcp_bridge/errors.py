@@ -17,6 +17,7 @@ import logging
 from dataclasses import dataclass
 
 from .fs_safety import PathSafetyError
+from .ooxml import ArchivePreflightError
 from .roots import UnknownRootError
 
 logger = logging.getLogger("personal_mcp_bridge")
@@ -56,6 +57,10 @@ def classify_exception(exc: Exception) -> PublicError:
         return PublicError("unknown-root", 403)
     if isinstance(exc, PathSafetyError):
         return PublicError("path-excluded", 403)
+    if isinstance(exc, ArchivePreflightError):
+        # OOXML preflight is a caller-visible refusal (bad or suspicious
+        # archive), not an internal failure.
+        return PublicError("archive-rejected", 400)
     if isinstance(exc, FileNotFoundError):
         return PublicError("file-not-found", 404)
     if isinstance(exc, NotADirectoryError):

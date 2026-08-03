@@ -30,6 +30,50 @@ def test_list_files_lists_immediate_children(registry):
     assert "local_path" not in welcome
 
 
+def test_list_files_reports_truncated_flag(registry):
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.list_files("notes", ".")
+    assert out["truncated"] is False
+    assert len(out["files"]) == 3  # welcome.md, todo.txt, sub
+
+
+def test_list_files_caps_output_for_large_directories(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_LIST_FILES_MAX_ENTRIES", "5")
+    root = tmp_path / "big"
+    root.mkdir()
+    for i in range(50):
+        (root / f"file-{i:03d}.txt").write_text("x", "utf-8")
+    registry = RootRegistry({"big": root})
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.list_files("big", ".")
+    assert len(out["files"]) == 5
+    assert out["truncated"] is True
+    # The first five entries by case-insensitive name are kept.
+    assert [item["name"] for item in out["files"]] == [
+        "file-000.txt",
+        "file-001.txt",
+        "file-002.txt",
+        "file-003.txt",
+        "file-004.txt",
+    ]
+
+
+def test_list_files_cap_is_respected_over_http(tmp_path: Path, monkeypatch):
+    monkeypatch.setenv("BRIDGE_LIST_FILES_MAX_ENTRIES", "3")
+    root = tmp_path / "big"
+    root.mkdir()
+    for i in range(10):
+        (root / f"f{i}.txt").write_text("x", "utf-8")
+    registry = RootRegistry({"big": root})
+    client = TestClient(
+        create_app(registry), client=("127.0.0.1", 1), base_url="http://127.0.0.1:8787"
+    )
+    out = client.get("/files", params={"root": "big", "path": "."}).json()
+    assert len(out["files"]) == 3
+    assert out["truncated"] is True
+
+
+
 def test_read_file_range_returns_bounded_lines(registry, sample_root: Path):
     (sample_root / "many.txt").write_text(
         "".join(f"line{n}\n" for n in range(1, 21)), "utf-8"

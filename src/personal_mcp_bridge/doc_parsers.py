@@ -55,6 +55,21 @@ def supported_extensions() -> set[str]:
     return exts
 
 
+def preflight(path: Path, limits: Any = None) -> None:
+    """Run OOXML archive-bomb checks; raise ``ArchivePreflightError``.
+
+    With ``limits`` omitted, the environment-configured caps apply. The read
+    path additionally preflights with its settings-derived limits so a
+    rejection is caller-visible rather than silently degrading to empty text.
+    """
+    from .config import load_doc_preflight_limits
+    from .ooxml import preflight_zip
+
+    if limits is None:
+        limits = load_doc_preflight_limits()
+    preflight_zip(path, limits)
+
+
 # ---------------------------------------------------------------------------
 # Helpers
 # ---------------------------------------------------------------------------
@@ -168,6 +183,7 @@ def _extract_pdf(path: Path) -> List[Block]:
 
 def _extract_docx(path: Path) -> List[Block]:
     try:
+        preflight(path)
         import docx  # python-docx
         document = docx.Document(str(path))
         blocks: List[Block] = []
@@ -202,6 +218,7 @@ def _extract_docx(path: Path) -> List[Block]:
 
 def _extract_pptx(path: Path) -> List[Block]:
     try:
+        preflight(path)
         from pptx import Presentation
         prs = Presentation(str(path))
         blocks: List[Block] = []
@@ -253,6 +270,7 @@ def _extract_xlsx(path: Path) -> List[Block]:
     non-empty lines rendered) -- the xlsx analogue of "page N" for PDFs.
     """
     try:
+        preflight(path)
         from openpyxl import load_workbook
     except Exception:
         return []
