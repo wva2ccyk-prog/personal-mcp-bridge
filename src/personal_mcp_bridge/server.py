@@ -339,6 +339,35 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON number: {value}")
 
 
+def _contains_lone_surrogate(value: str) -> bool:
+    """True when ``value`` contains an unpaired UTF-16 surrogate code point."""
+    return any(0xD800 <= ord(char) <= 0xDFFF for char in value)
+
+
+def _validate_json_strings(value: object) -> None:
+    """Recursively reject any string containing an unpaired surrogate.
+
+    Python's ``json.loads`` accepts escaped lone surrogates such as
+    ``"\\ud800"``, producing a Python string with a code point in the
+    surrogate range. Such a value cannot be serialized to UTF-8 by the HTTP
+    response layer (``UnicodeEncodeError`` -> unhandled 500), so it must be
+    rejected at the boundary before it reaches jsonrpc ids, methods, tool
+    names, parameter keys/values, or nested structures.
+    """
+    if isinstance(value, str):
+        if _contains_lone_surrogate(value):
+            raise ValueError("JSON string contains an unpaired surrogate")
+        return
+    if isinstance(value, list):
+        for item in value:
+            _validate_json_strings(item)
+        return
+    if isinstance(value, dict):
+        for key, item in value.items():
+            _validate_json_strings(key)
+            _validate_json_strings(item)
+
+
 async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | JSONResponse:
     """Read and parse a JSON request body, bounded by ``max_body_bytes``.
 
@@ -384,6 +413,7 @@ async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | 
             body.decode("utf-8"),
             parse_constant=_reject_json_constant,
         )
+        _validate_json_strings(payload)
     except (
         UnicodeDecodeError,
         json.JSONDecodeError,
@@ -391,8 +421,8 @@ async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | 
         RecursionError,
     ):
         # Malformed input must never produce an unhandled HTTP 500: NaN /
-        # Infinity (parse_constant), huge/overflowing numbers, and deeply
-        # nested structures all map to a clean 400.
+        # Infinity (parse_constant), huge/overflowing numbers, deeply nested
+        # structures, and unpaired surrogates all map to a clean 400.
         return JSONResponse({"error": "invalid-json"}, status_code=400)
     if not isinstance(payload, dict):
         return JSONResponse({"error": "json-object-required"}, status_code=400)

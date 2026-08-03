@@ -453,16 +453,18 @@ def handle_json_rpc(
         return _json_rpc_error(
             request_id, -32600, "invalid-request: method must be a string"
         )
+    # Id type is validated before params type so that an invalid id yields a
+    # deterministic -32600 (id null) even when params are also malformed.
+    if has_id and not _valid_json_rpc_id(raw_id):
+        # JSON-RPC: when the id itself cannot be detected, the response id is
+        # null rather than an echo of the invalid value.
+        return _json_rpc_error(None, -32600, "invalid-request: unsupported id type")
     params = request.get("params")
     if params is not None and not isinstance(params, dict):
         return _json_rpc_error(
             request_id, -32602, "invalid-params: params must be an object"
         )
     params = params or {}
-    if has_id and not _valid_json_rpc_id(raw_id):
-        # JSON-RPC: when the id itself cannot be detected, the response id is
-        # null rather than an echo of the invalid value.
-        return _json_rpc_error(None, -32600, "invalid-request: unsupported id type")
 
     # 2. Only now is a request without an id classified as a notification.
     if not has_id:

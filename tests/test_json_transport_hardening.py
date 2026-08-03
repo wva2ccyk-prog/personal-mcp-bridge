@@ -278,3 +278,62 @@ def test_many_tiny_chunks_keep_allocation_bounded(registry, monkeypatch):
     # The old chunk-list approach retained ~100k bytes objects (~3 MB); the
     # bytearray buffer stays near the 100 KB limit plus decode overhead.
     assert peak < 1_500_000, f"peak allocation was {peak / 1e6:.1f} MB"
+
+
+# --------------------------------------------------------------------------- #
+# Unpaired surrogate rejection
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "body",
+    [
+        b'{"jsonrpc":"2.0","id":"\\ud800","method":"tools/list"}',
+        b'{"jsonrpc":"2.0","id":1,"method":"\\ud800"}',
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"x":"\\ud800"}}',
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"\\ud800":1}}',
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"list_roots","arguments":{"x":"\\ud800"}}}',
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"read_file","arguments":{"path":"\\ud800"}}}',
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"nested":{"a":"\\ud800"}}}',
+        b'{"jsonrpc":"2.0","id":1,"method":"tools/list","params":{"arr":["\\ud800"]}}',
+    ],
+)
+def test_lone_surrogate_in_any_position_is_rejected(registry, body):
+    """An escaped lone surrogate anywhere in the JSON object must be rejected
+    with 400 invalid-json, never a UnicodeEncodeError / HTTP 500."""
+    response = _client(registry).post("/mcp", content=body)
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid-json"}
+
+
+@pytest.mark.parametrize("raw", [b"\\ud800", b"\\udfff"])
+def test_high_and_low_lone_surrogates_are_rejected(registry, raw):
+    body = b'{"jsonrpc":"2.0","id":"' + raw + b'","method":"tools/list"}'
+    response = _client(registry).post("/mcp", content=body)
+    assert response.status_code == 400
+    assert response.json() == {"error": "invalid-json"}
+
+
+def test_valid_surrogate_pair_for_non_bmp_char_is_accepted(registry):
+    """A proper surrogate pair encoding a non-BMP scalar (U+1F600) must work."""
+    body = b'{"jsonrpc":"2.0","id":"\\ud83d\\ude00","method":"tools/list"}'
+    response = _client(registry).post("/mcp", content=body)
+    assert response.status_code == 200
+    assert response.json()["id"] == "\U0001F600"
+
+
+def test_korean_and_emoji_strings_are_accepted(registry):
+    body = (
+        '{"jsonrpc":"2.0","id":"한글😀","method":"tools/list","params":{"q":"테스트"}}'
+    ).encode("utf-8")
+    response = _client(registry).post("/mcp", content=body)
+    assert response.status_code == 200
+    assert response.json()["id"] == "한글😀"
+
+
+def test_surrogate_is_rejected_before_response_serialization(registry):
+    """The rejection must happen at the body boundary, so no 500 escapes."""
+    body = b'{"jsonrpc":"2.0","id":"\\ud800","method":"tools/list"}'
+    response = _client(registry).post("/mcp", content=body)
+    assert response.status_code == 400
+    assert response.status_code != 500

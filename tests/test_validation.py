@@ -417,6 +417,9 @@ def test_invalid_id_is_never_reflected_in_early_errors(registry, bad_id, envelop
     [True, False, [], {}, [1], {"secret": "value"}, float("nan"), float("inf"), float("-inf")],
 )
 def test_invalid_id_with_each_envelope_error_uses_null_id(registry, bad_id):
+    """The handler validates in a fixed order (jsonrpc, method, id, params), so
+    an invalid id combined with any later envelope error deterministically
+    returns -32600 with id null - never -32602."""
     bridge = ReadOnlyBridge(registry)
     cases = [
         {"jsonrpc": "1.0", "id": bad_id, "method": "tools/list"},  # wrong jsonrpc
@@ -426,7 +429,7 @@ def test_invalid_id_with_each_envelope_error_uses_null_id(registry, bad_id):
     ]
     for request in cases:
         response = handle_json_rpc(bridge, request)
-        assert response["error"]["code"] in (-32600, -32602)
+        assert response["error"]["code"] == -32600
         assert response["id"] is None
 
 
