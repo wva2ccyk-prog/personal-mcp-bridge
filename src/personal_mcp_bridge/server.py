@@ -59,6 +59,7 @@ from .release_mode import (
     startup_diagnostic,
 )
 from .roots import RootRegistry
+from .text_safety import contains_surrogate_code_point
 
 
 def _is_loopback_name(host: str) -> bool:
@@ -357,11 +358,6 @@ def _reject_json_constant(value: str) -> None:
     raise ValueError(f"non-finite JSON number: {value}")
 
 
-def _contains_lone_surrogate(value: str) -> bool:
-    """True when ``value`` contains an unpaired UTF-16 surrogate code point."""
-    return any(0xD800 <= ord(char) <= 0xDFFF for char in value)
-
-
 def _validate_json_strings(value: object) -> None:
     """Recursively reject any string containing an unpaired surrogate.
 
@@ -370,10 +366,12 @@ def _validate_json_strings(value: object) -> None:
     surrogate range. Such a value cannot be serialized to UTF-8 by the HTTP
     response layer (``UnicodeEncodeError`` -> unhandled 500), so it must be
     rejected at the boundary before it reaches jsonrpc ids, methods, tool
-    names, parameter keys/values, or nested structures.
+    names, parameter keys/values, or nested structures. The shared
+    ``text_safety.contains_surrogate_code_point`` helper is used so incoming
+    JSON and filesystem-derived strings share one policy.
     """
     if isinstance(value, str):
-        if _contains_lone_surrogate(value):
+        if contains_surrogate_code_point(value):
             raise ValueError("JSON string contains an unpaired surrogate")
         return
     if isinstance(value, list):

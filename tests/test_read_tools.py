@@ -580,3 +580,30 @@ def test_mcp_read_file_call_returns_structured_content(tmp_path: Path, monkeypat
     payload = response.json()["result"]
     assert payload["structuredContent"]["content"] == "hello"
     assert payload["structuredContent"]["truncated"] is True
+
+
+# --------------------------------------------------------------------------- #
+# Direct references to surrogate-containing paths -> stable error
+# --------------------------------------------------------------------------- #
+
+
+def test_direct_read_of_surrogate_path_is_rejected(registry, sample_root: Path):
+    """A direct reference to a path whose public reference contains a surrogate
+    code point (POSIX surrogateescape) is refused with a stable error, not a
+    500. Uses a synthetic surrogate name so it runs on every platform."""
+    from personal_mcp_bridge.fs_safety import PathSafetyError
+
+    bridge = ReadOnlyBridge(registry)
+    surrogate_name = "bad-\udcff.txt"
+    with pytest.raises(PathSafetyError):
+        bridge.read_file("notes", surrogate_name)
+
+
+def test_read_multiple_files_rejects_surrogate_path_without_echo(
+    registry, sample_root: Path
+):
+    """A caller-supplied surrogate-containing path aborts the whole call with a
+    stable error instead of being echoed in the response."""
+    bridge = ReadOnlyBridge(registry)
+    with pytest.raises(ValueError, match="not representable as a public reference"):
+        bridge.read_multiple_files("notes", ["ok.txt", "bad-\udcff.txt"])

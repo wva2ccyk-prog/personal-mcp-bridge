@@ -22,6 +22,7 @@ from . import doc_parsers
 from .config import BridgeSettings, load_settings
 from .errors import classify_exception
 from .fs_safety import (
+    PathSafetyError,
     assert_public_path_allowed,
     is_ignored_rel_path,
     is_sensitive_rel_path,
@@ -29,6 +30,7 @@ from .fs_safety import (
 )
 from .release_mode import include_local_paths
 from .roots import RootRegistry
+from .text_safety import contains_surrogate_code_point
 from .text_stream import iter_streaming_lines
 
 DEFAULT_MAX_READ_BYTES = 256 * 1024
@@ -97,6 +99,33 @@ def _bounded_int(raw: object, *, default: int, minimum: int, maximum: int) -> in
     return max(minimum, min(value, maximum))
 
 
+def _assert_public_reference_safe(rel: str) -> None:
+    """Reject a resolved relative path that is not representable as a public
+    JSON reference.
+
+    A POSIX filename with undecodable bytes is decoded by Python with
+    ``surrogateescape``, producing a string that contains a surrogate code
+    point. Such a value cannot be serialized to UTF-8 JSON, so a direct
+    reference to it is refused with a stable ``path-excluded`` error instead of
+    an unhandled ``UnicodeEncodeError``.
+    """
+    if contains_surrogate_code_point(rel):
+        raise PathSafetyError("path is not representable as a public reference")
+
+
+def _safe_local_path(path: Path) -> str | None:
+    """Return ``str(path)`` when it is safe for UTF-8 JSON output, else None.
+
+    Used for ``INCLUDE_LOCAL_PATHS=1`` debug output: an unsafe local path is
+    omitted rather than passed into ``JSONResponse``, which would raise an
+    unhandled ``UnicodeEncodeError``.
+    """
+    text = str(path)
+    if contains_surrogate_code_point(text):
+        return None
+    return text
+
+
 @dataclass
 class SearchMatch:
     ref: str
@@ -154,7 +183,9 @@ class ReadOnlyBridge:
         for alias in self.registry.aliases():
             entry: dict = {"alias": alias}
             if expose_paths:
-                entry["local_path"] = str(self.registry.root_path(alias))
+                local_path = _safe_local_path(self.registry.root_path(alias))
+                if local_path is not None:
+                    entry["local_path"] = local_path
             roots.append(entry)
         return {"roots": roots, "empty": self.registry.is_empty}
 
@@ -189,6 +220,11 @@ class ReadOnlyBridge:
                 except (OSError, RuntimeError, ValueError):
                     continue
                 rel = actual.relative_to(root).as_posix()
+                if contains_surrogate_code_point(child.name) or contains_surrogate_code_point(rel):
+                    # A filename with undecodable bytes cannot be surfaced as a
+                    # public reference; skip it so one bad entry does not break
+                    # the whole listing.
+                    continue
                 if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
                     continue
                 item = {
@@ -199,7 +235,9 @@ class ReadOnlyBridge:
                     "size": actual.stat().st_size if actual.is_file() else None,
                 }
                 if include_local_paths():
-                    item["local_path"] = str(actual)
+                    local_path = _safe_local_path(actual)
+                    if local_path is not None:
+                        item["local_path"] = local_path
                 seen += 1
                 yield item
 
@@ -226,6 +264,7 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         ext = resolved.suffix.lower()
@@ -268,7 +307,9 @@ class ReadOnlyBridge:
             "limits": {"max_chars": limit},
         }
         if include_local_paths():
-            result["local_path"] = str(resolved)
+            local_path = _safe_local_path(resolved)
+            if local_path is not None:
+                result["local_path"] = local_path
         return result
 
     def read_file_range(
@@ -291,6 +332,7 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         limit = _bounded_int(
@@ -360,6 +402,7 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         if not resolved.is_file():
             raise FileNotFoundError(f"Not a file: {alias}/{rel_path}")
         limit = _bounded_int(
@@ -447,6 +490,12 @@ class ReadOnlyBridge:
             raise ValueError(
                 f"At most {MAX_PATHS_PER_CALL} paths per call; got {len(paths)}."
             )
+        for raw in paths:
+            if contains_surrogate_code_point(str(raw)):
+                # The requested path is echoed back in the response; a
+                # surrogate-containing path cannot be surfaced as a public
+                # reference, so refuse the whole call without echoing it.
+                raise ValueError("path is not representable as a public reference")
         total_limit = _bounded_int(
             max_chars,
             default=self.read_max_chars,
@@ -513,6 +562,7 @@ class ReadOnlyBridge:
         root = self.registry.root_path(alias)
         rel = resolved.relative_to(root).as_posix()
         assert_public_path_allowed(rel)
+        _assert_public_reference_safe(rel)
         info = {
             "ref": self.registry.public_ref(alias, rel),
             "relative_path": rel,
@@ -529,7 +579,9 @@ class ReadOnlyBridge:
                 stat.st_mtime, timezone.utc
             ).isoformat()
         if include_local_paths():
-            info["local_path"] = str(resolved)
+            local_path = _safe_local_path(resolved)
+            if local_path is not None:
+                info["local_path"] = local_path
         return info
 
     @staticmethod

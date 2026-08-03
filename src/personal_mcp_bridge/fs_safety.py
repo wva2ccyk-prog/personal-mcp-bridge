@@ -14,6 +14,8 @@ from collections.abc import Iterable, Iterator
 from pathlib import Path, PurePosixPath
 from typing import NamedTuple
 
+from .text_safety import contains_surrogate_code_point
+
 
 class SafeFile(NamedTuple):
     path: Path
@@ -225,6 +227,10 @@ def iter_safe_files(
         for dirname in dirs:
             if is_ignored_dir_name(dirname):
                 continue
+            if contains_surrogate_code_point(dirname):
+                # A directory whose name is not representable as a public
+                # reference cannot be surfaced; prune it from the walk.
+                continue
             child = current_path / dirname
             try:
                 if child.is_symlink() and not follow_symlinks:
@@ -237,6 +243,8 @@ def iter_safe_files(
         dirs[:] = kept_dirs
 
         for filename in files:
+            if contains_surrogate_code_point(filename):
+                continue
             path = current_path / filename
             try:
                 if path.is_symlink() and not follow_symlinks:
@@ -247,6 +255,10 @@ def iter_safe_files(
                 if not resolved.is_file():
                     continue
                 rel = resolved.relative_to(root_resolved).as_posix()
+                if contains_surrogate_code_point(rel):
+                    # A public reference for this file would contain a surrogate
+                    # code point and could not be serialized to UTF-8 JSON.
+                    continue
                 if is_ignored_rel_path(rel) or is_sensitive_rel_path(rel):
                     continue
                 if exts is not None and resolved.suffix.lower() not in exts:
