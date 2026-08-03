@@ -431,3 +431,54 @@ def test_invalid_id_with_each_envelope_error_uses_null_id(registry, bad_id):
 
 
 # --------------------------------------------------------------------------- #
+# tools/call: arguments is optional
+# --------------------------------------------------------------------------- #
+
+
+def test_list_roots_without_arguments_succeeds(registry):
+    bridge = ReadOnlyBridge(registry)
+    response = handle_json_rpc(
+        bridge,
+        {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {"name": "list_roots"}},
+    )
+    assert "error" not in response
+    assert response["result"]["structuredContent"]["roots"] == [{"alias": "notes"}]
+
+
+def test_list_roots_with_empty_arguments_object_succeeds(registry):
+    bridge = ReadOnlyBridge(registry)
+    response = _call(bridge, "list_roots", {})
+    assert "error" not in response
+
+
+def test_read_file_without_arguments_is_32602(registry):
+    """Omitted arguments is {}, so the schema's required root/path still
+    fail validation - it must not silently succeed."""
+    bridge = ReadOnlyBridge(registry)
+    response = handle_json_rpc(
+        bridge,
+        {
+            "jsonrpc": "2.0",
+            "id": 1,
+            "method": "tools/call",
+            "params": {"name": "read_file"},
+        },
+    )
+    assert response["error"]["code"] == -32602
+    assert "missing required property" in response["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "bad_args",
+    [None, False, 0, "", []],
+)
+def test_falsy_arguments_values_are_rejected_not_collapsed(registry, bad_args):
+    """`or {}` would collapse these into {}; exact-type validation must not."""
+    bridge = ReadOnlyBridge(registry)
+    response = _rpc(
+        bridge,
+        "tools/call",
+        {"name": "list_roots", "arguments": bad_args},
+    )
+    assert response["error"]["code"] == -32602
+    assert "arguments must be an object" in response["error"]["message"]

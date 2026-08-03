@@ -368,6 +368,24 @@ def _initialize_result(requested_version: str) -> dict[str, Any]:
     }
 
 
+def looks_like_json_rpc_response(payload: Any) -> bool:
+    """True when ``payload`` is shaped like a JSON-RPC Response object.
+
+    The Streamable HTTP transport can carry responses from the client to the
+    server, but this server never issues server-to-client requests, so there
+    is no request id for which a client response would be expected. A
+    response-shaped object (``jsonrpc: "2.0"`` with ``result`` or ``error``)
+    is rejected at the HTTP boundary with a stable error instead of being
+    misrouted as a malformed request (which would otherwise produce a
+    misleading ``-32600`` with HTTP 200).
+    """
+    if not isinstance(payload, dict):
+        return False
+    if payload.get("jsonrpc") != "2.0":
+        return False
+    return "result" in payload or "error" in payload
+
+
 def tool_names() -> frozenset[str]:
     """Names the dispatcher accepts. Read-only by construction."""
     return frozenset(schema["name"] for schema in tool_schemas(1))
@@ -447,11 +465,18 @@ def handle_json_rpc(
             result = {"tools": tool_schemas(bridge.read_max_chars)}
         elif method == "tools/call":
             name = params.get("name")
-            args = params.get("arguments")
             if not isinstance(name, str) or not name:
                 return _json_rpc_error(
                     request_id, -32602, "invalid-params: name must be a string"
                 )
+            # ``arguments`` is optional: an omitted property means an empty
+            # object. ``params.get("arguments") or {}`` is deliberately not
+            # used, because that would collapse falsy invalids (null, false,
+            # 0, "") into {} instead of rejecting them.
+            if "arguments" not in params:
+                args: dict[str, Any] = {}
+            else:
+                args = params["arguments"]
             if not isinstance(args, dict):
                 return _json_rpc_error(
                     request_id, -32602, "invalid-params: arguments must be an object"

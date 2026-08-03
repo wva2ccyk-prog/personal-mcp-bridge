@@ -42,7 +42,11 @@ from .bridge import ReadOnlyBridge, SearchResult
 from .config import load_settings
 from .errors import classify_exception
 from .fs_safety import PathSafetyError
-from .mcp import SUPPORTED_PROTOCOL_VERSIONS, handle_json_rpc
+from .mcp import (
+    SUPPORTED_PROTOCOL_VERSIONS,
+    handle_json_rpc,
+    looks_like_json_rpc_response,
+)
 from .rate_limit import RateLimiter, effective_rate_limit
 from .release_mode import (
     LOOPBACK_HOSTNAMES,
@@ -559,6 +563,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
         payload = await _json_body(request, settings.http_max_body_bytes)
         if isinstance(payload, JSONResponse):
             return payload
+        if looks_like_json_rpc_response(payload):
+            # A JSON-RPC response object is not a request; this server never
+            # issues server-to-client requests, so there is no id to correlate.
+            return JSONResponse(
+                {"error": "unexpected-json-rpc-response"}, status_code=400
+            )
         response = handle_json_rpc(bridge, payload)
         if response is None:
             # Accepted MCP notification: 202 Accepted with no body, per the

@@ -90,6 +90,35 @@ def test_non_finite_id_supplied_directly_is_rejected(registry, bad):
 
 
 # --------------------------------------------------------------------------- #
+# JSON-RPC response objects are not requests
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    "payload",
+    [
+        {"jsonrpc": "2.0", "id": 1, "result": {}},
+        {"jsonrpc": "2.0", "id": 1, "error": {"code": -32000, "message": "x"}},
+        {"jsonrpc": "2.0", "id": 1, "result": {}, "error": {"code": -32000, "message": "x"}},
+        {"jsonrpc": "2.0", "id": 1, "result": {}, "method": "tools/list"},
+        {"jsonrpc": "2.0", "result": {}},  # missing id
+        {"jsonrpc": "2.0", "id": [], "result": {}},  # invalid id type
+        {"jsonrpc": "2.0", "id": 1, "error": {}},  # malformed error structure
+    ],
+)
+def test_response_shaped_objects_are_rejected_with_400(registry, payload):
+    response = _client(registry).post("/mcp", json=payload)
+    assert response.status_code == 400
+    assert response.json() == {"error": "unexpected-json-rpc-response"}
+
+
+def test_valid_request_is_not_treated_as_response(registry):
+    response = _client(registry).post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 1, "method": "tools/list"}
+    )
+    assert response.status_code == 200
+    assert "result" in response.json()
+# --------------------------------------------------------------------------- #
 # Many-chunk body allocation
 # --------------------------------------------------------------------------- #
 
