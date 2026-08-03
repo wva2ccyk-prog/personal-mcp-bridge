@@ -272,8 +272,12 @@ def test_read_multiple_files_mixture_respects_budget(registry, sample_root: Path
     assert out["limits"]["used_payload_chars"] <= out["limits"]["max_payload_chars"]
 
 
-def test_read_multiple_files_exact_boundary_fits(registry, sample_root: Path):
-    """An item whose whole charge lands exactly on the budget is emitted."""
+def test_read_multiple_files_exact_boundary_fits_not_truncated(
+    registry, sample_root: Path
+):
+    """When the whole budget is used exactly and all requested files are
+    processed, the result is NOT truncated - exact budget usage is not itself
+    truncation."""
     (sample_root / "a.txt").write_bytes(b"x\n")  # exact bytes, platform-independent
     bridge = ReadOnlyBridge(registry)
     cost = (
@@ -285,6 +289,30 @@ def test_read_multiple_files_exact_boundary_fits(registry, sample_root: Path):
     out = bridge.read_multiple_files("notes", ["a.txt"], max_chars=cost)
     assert len(out["files"]) == 1
     assert out["limits"]["used_payload_chars"] == cost
+    assert out["limits"]["max_payload_chars"] == cost
+    assert out["truncated"] is False
+
+
+def test_read_multiple_files_exact_fit_with_remaining_path_is_truncated(
+    registry, sample_root: Path
+):
+    """The first item exactly fills the budget; a second requested path remains,
+    so it is omitted and truncated is true."""
+    (sample_root / "a.txt").write_bytes(b"x\n")
+    (sample_root / "b.txt").write_bytes(b"y\n")
+    bridge = ReadOnlyBridge(registry)
+    cost = (
+        PAYLOAD_ITEM_ALLOWANCE
+        + len("a.txt")
+        + len("notes/a.txt")
+        + len("x\n")
+    )
+    out = bridge.read_multiple_files("notes", ["a.txt", "b.txt"], max_chars=cost)
+    assert [item["path"] for item in out["files"]] == ["a.txt"]
+    assert out["limits"]["used_payload_chars"] == cost
+    assert out["limits"]["max_payload_chars"] == cost
+    assert out["truncated"] is True
+    assert "b.txt" not in {item["path"] for item in out["files"]}
 
 
 def test_read_multiple_files_one_character_over_boundary_drops_item(

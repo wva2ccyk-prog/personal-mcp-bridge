@@ -549,7 +549,7 @@ class ReadOnlyBridge:
             )
         return {
             "files": results,
-            "truncated": truncated or used >= total_limit,
+            "truncated": truncated,
             "limits": {
                 "max_payload_chars": total_limit,
                 "used_payload_chars": used,
