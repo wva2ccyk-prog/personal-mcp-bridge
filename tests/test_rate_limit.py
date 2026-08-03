@@ -220,3 +220,52 @@ def test_public_mode_applies_configured_limit(registry, monkeypatch):
     assert client.get("/roots").status_code == 200
     assert client.get("/roots").status_code == 200
     assert client.get("/roots").status_code == 429
+
+# --------------------------------------------------------------------------- #
+# /health reports the effective rate limit, not just the configured value
+# --------------------------------------------------------------------------- #
+
+
+def _health_limits(registry):
+    return TestClient(
+        create_app(registry),
+        client=("127.0.0.1", 12345),
+        base_url="http://127.0.0.1:8787",
+    ).get("/health").json()["limits"]
+
+
+def test_health_private_unset_rate_limit(registry):
+    limits = _health_limits(registry)
+    assert limits["configured_rate_limit_per_minute"] == 0
+    assert limits["effective_rate_limit_per_minute"] == 0
+
+
+def test_health_private_explicit_zero_rate_limit(registry, monkeypatch):
+    monkeypatch.setenv("BRIDGE_RATE_LIMIT_PER_MINUTE", "0")
+    limits = _health_limits(registry)
+    assert limits["configured_rate_limit_per_minute"] == 0
+    assert limits["effective_rate_limit_per_minute"] == 0
+
+
+def test_health_private_positive_rate_limit(registry, monkeypatch):
+    monkeypatch.setenv("BRIDGE_RATE_LIMIT_PER_MINUTE", "50")
+    limits = _health_limits(registry)
+    assert limits["configured_rate_limit_per_minute"] == 50
+    assert limits["effective_rate_limit_per_minute"] == 50
+
+
+def test_health_public_unset_rate_limit_reports_default(registry, monkeypatch):
+    monkeypatch.setenv("BRIDGE_PUBLIC_MODE", "1")
+    monkeypatch.setenv("BRIDGE_TOKEN", STRONG)
+    limits = _health_limits(registry)
+    assert limits["configured_rate_limit_per_minute"] == 0
+    assert limits["effective_rate_limit_per_minute"] == DEFAULT_PUBLIC_RATE_LIMIT_PER_MINUTE
+
+
+def test_health_public_positive_rate_limit(registry, monkeypatch):
+    monkeypatch.setenv("BRIDGE_PUBLIC_MODE", "1")
+    monkeypatch.setenv("BRIDGE_TOKEN", STRONG)
+    monkeypatch.setenv("BRIDGE_RATE_LIMIT_PER_MINUTE", "7")
+    limits = _health_limits(registry)
+    assert limits["configured_rate_limit_per_minute"] == 7
+    assert limits["effective_rate_limit_per_minute"] == 7

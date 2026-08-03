@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import os
 from dataclasses import dataclass, field
+from typing import Any
 
 from .ooxml import ArchiveLimits
 
@@ -118,7 +119,18 @@ class BridgeSettings:
     #: None = unset, 0 = disabled (private mode only), n = requests per minute.
     rate_limit_per_minute: int | None = None
 
-    def as_public_dict(self) -> dict[str, int]:
+    def as_public_dict(self) -> dict[str, Any]:
+        """Settings surfaced by ``/health``.
+
+        The rate limit is reported twice on purpose: what was configured (0
+        when unset/disabled) and what actually applies at runtime. In
+        public/tunnel mode an unset value is still a finite default, so
+        labelling the configured value as the effective limit would misreport
+        the runtime behavior.
+        """
+        from .rate_limit import effective_rate_limit
+        from .release_mode import public_mode_enabled
+
         return {
             "read_max_chars": self.read_max_chars,
             "search_max_file_bytes": self.search_max_file_bytes,
@@ -130,7 +142,10 @@ class BridgeSettings:
             "doc_max_member_bytes": self.doc_preflight.max_member_bytes,
             "doc_max_compression_ratio": int(self.doc_preflight.max_compression_ratio),
             "list_files_max_entries": self.list_files_max_entries,
-            "rate_limit_per_minute": self.rate_limit_per_minute or 0,
+            "configured_rate_limit_per_minute": self.rate_limit_per_minute or 0,
+            "effective_rate_limit_per_minute": effective_rate_limit(
+                self.rate_limit_per_minute, public_mode_enabled()
+            ),
         }
 
 

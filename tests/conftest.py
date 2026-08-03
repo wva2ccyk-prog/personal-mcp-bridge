@@ -31,7 +31,9 @@ def registry(sample_root: Path) -> RootRegistry:
 
 @pytest.fixture(autouse=True)
 def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Tests must never depend on the invoking shell's environment."""
     for name in (
+        # Exposure / security posture
         "BRIDGE_PUBLIC_MODE",
         "BRIDGE_TUNNEL_MODE",
         "BRIDGE_TOKEN",
@@ -40,5 +42,21 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "BRIDGE_ROOTS",
         "BRIDGE_ALLOWED_ORIGINS",
         "BRIDGE_ALLOWED_HOSTS",
+        # Resource limits and behavior
+        "BRIDGE_RATE_LIMIT_PER_MINUTE",
+        "BRIDGE_HTTP_MAX_BODY_BYTES",
+        "BRIDGE_READ_MAX_CHARS",
+        "BRIDGE_SEARCH_MAX_FILE_BYTES",
+        "BRIDGE_MAX_MATCHES",
+        "BRIDGE_DOC_MAX_FILE_BYTES",
+        "BRIDGE_DOC_MAX_ARCHIVE_MEMBERS",
+        "BRIDGE_DOC_MAX_UNCOMPRESSED_BYTES",
+        "BRIDGE_DOC_MAX_MEMBER_BYTES",
+        "BRIDGE_DOC_MAX_COMPRESSION_RATIO",
+        "BRIDGE_LIST_FILES_MAX_ENTRIES",
+        # Document parser row/col caps
+        "BRIDGE_XLSX_MAX_SHEETS",
+        "BRIDGE_XLSX_MAX_ROWS",
+        "BRIDGE_XLSX_MAX_COLS",
     ):
         monkeypatch.delenv(name, raising=False)

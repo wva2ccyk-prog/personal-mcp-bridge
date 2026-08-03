@@ -32,9 +32,6 @@ leaves alpha.
   `.kube`, `.docker`, and `.gnupg` directories.
 - Bearer tokens are compared with `hmac.compare_digest` instead of `!=`, which
   short-circuited and leaked the token to timing analysis.
-
-- Bearer tokens are compared with `hmac.compare_digest` instead of `!=`, which
-  short-circuited and leaked the token to timing analysis.
 - Every caller-facing surface now returns stable, documented error codes
   instead of raw exception text. Unexpected failures are logged server-side
   with their traceback and reported only as `internal-error`, so an OS-level

@@ -77,6 +77,10 @@ def preflight_zip(path: Path, limits: ArchiveLimits) -> None:
         if info.file_size > limits.max_member_bytes:
             raise ArchivePreflightError("member-size-exceeded")
         total_uncompressed += info.file_size
+        if info.file_size > 0 and info.compress_size == 0:
+            # A nonzero payload declared as compressing to zero bytes is a
+            # manipulated directory entry; treat it as an implausible ratio.
+            raise ArchivePreflightError("compression-ratio-exceeded")
         if (
             info.compress_size > 0
             and info.file_size / info.compress_size > limits.max_compression_ratio

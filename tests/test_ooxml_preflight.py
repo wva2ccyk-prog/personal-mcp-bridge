@@ -164,3 +164,27 @@ def test_preflight_does_not_extract_members_to_disk(tmp_path: Path):
     preflight_zip(path, TINY)
     leftovers = [p for p in tmp_path.iterdir() if p.name != "noextract.docx"]
     assert leftovers == []
+
+def test_zero_compressed_size_with_nonzero_payload_is_rejected(tmp_path: Path):
+    """A manipulated central-directory entry declaring compress_size == 0 with
+    file_size > 0 must not slip past the ratio check."""
+    path = tmp_path / "zerocomp.docx"
+    with zipfile.ZipFile(path, "w", compression=zipfile.ZIP_STORED) as zf:
+        zf.writestr("word/document.xml", b"abcd")
+    data = bytearray(path.read_bytes())
+    central = data.find(b"PK\x01\x02")
+    assert central != -1
+    # Central directory compressed-size field is a 4-byte little-endian value
+    # at offset +20 from the record start.
+    data[central + 20 : central + 24] = (0).to_bytes(4, "little")
+    path.write_bytes(bytes(data))
+
+    # Sanity: zipfile still parses the central directory and reports the
+    # doctored sizes.
+    with zipfile.ZipFile(path) as zf:
+        info = zf.infolist()[0]
+        assert info.file_size == 4
+        assert info.compress_size == 0
+
+    with pytest.raises(ArchivePreflightError, match="compression-ratio-exceeded"):
+        preflight_zip(path, TINY)
