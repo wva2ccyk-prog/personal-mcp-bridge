@@ -366,7 +366,13 @@ class ReadOnlyBridge:
         # One global output budget instead of ``last_lines x max_chars``: the
         # window never retains more than ``limit`` characters total, so a tail
         # request cannot balloon memory with the window size alone.
-        window: deque[tuple[str, int]] = deque(maxlen=last_lines)
+        #
+        # ``deque(maxlen=...)`` is deliberately NOT used: its silent auto-eviction
+        # would drop the oldest line without subtracting its length from ``used``,
+        # so the retained content and the budget accounting would diverge and the
+        # budget loop could later discard valid tail lines. Both limits are
+        # enforced explicitly below.
+        window: deque[tuple[str, int]] = deque()
         used = 0
         total = 0
         truncated = False
@@ -376,8 +382,15 @@ class ReadOnlyBridge:
             if len(piece) > limit:
                 piece = piece[:limit]
                 truncated = True
+            if len(window) >= last_lines:
+                # The window is full: drop the oldest line to make room. This is
+                # normal tail behavior (the line falls outside the requested
+                # window), so it does not set ``truncated``.
+                _, dropped_len = window.popleft()
+                used -= dropped_len
             while window and used + len(piece) > limit:
-                # Discard the earliest retained line to stay inside the budget.
+                # Discard lines that belong to the requested window only because
+                # of the character budget; that IS truncation.
                 _, dropped_len = window.popleft()
                 used -= dropped_len
                 truncated = True
