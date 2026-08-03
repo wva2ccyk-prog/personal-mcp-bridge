@@ -102,6 +102,15 @@ model as documented and the safety model as implemented.
   response cap) with a top-level `truncated` flag.
 - `done` Reject escaped lone Unicode surrogates in parsed JSON (IDS, methods,
   params keys/values, nested structures) while keeping valid non-BMP text.
+- `done` Keep filesystem-derived surrogateescape names out of JSON responses:
+  discovery (`list_files`, `search`) skips undecodable-byte entries, direct
+  reads of such a path return the stable `path-excluded` error, and
+  `INCLUDE_LOCAL_PATHS=1` debug output omits unsafe local paths. One shared
+  `text_safety` helper backs both the JSON and filesystem checks.
+- `done` `read_multiple_files` reports `truncated=false` when the aggregate
+  budget is used exactly and nothing is omitted; `truncated=true` only when an
+  item is actually dropped (budget/allowance exhaustion or a remaining path
+  that cannot fit).
 - `done` Deterministic JSON-RPC validation order (jsonrpc, method, id type,
   params), so an invalid id combined with invalid params returns exactly
   `-32600` with `id: null`.

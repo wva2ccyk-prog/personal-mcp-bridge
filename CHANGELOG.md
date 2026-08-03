@@ -24,6 +24,19 @@ leaves alpha.
   caller-visible payload-string budget counted in Python characters - not a
   serialized JSON or HTTP response cap. The response reports
   `limits.max_payload_chars` / `limits.used_payload_chars`.
+- Filesystem-derived surrogateescape names are kept out of JSON responses. On
+  POSIX, a filename with undecodable bytes is decoded by Python as a lone
+  surrogate (e.g. `b"bad-\xff.txt"` -> `"bad-\udcff.txt"`), which strict UTF-8
+  JSON cannot encode. Discovery (`list_files`, `search`) skips such entries so
+  one undecodable filename does not break a listing; direct reads of such a
+  path are refused with the stable `path-excluded` error; and
+  `INCLUDE_LOCAL_PATHS=1` debug output omits any unsafe local path. The shared
+  `text_safety` helper backs both this and the incoming-JSON lone-surrogate
+  rejection.
+- `read_multiple_files` no longer reports `truncated=true` merely because the
+  aggregate budget was used exactly. `truncated` is true only when an item is
+  actually omitted (budget/allowance exhaustion or a remaining caller-supplied
+  path that cannot fit).
 
 ### Security (protocol/input hardening round)
 - HTTP JSON parsing is strict: `NaN`, `Infinity`, and `-Infinity` are rejected

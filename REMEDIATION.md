@@ -905,6 +905,15 @@ A fourth review found final protocol and accuracy issues, all fixed:
   post-parse validation, so no `UnicodeEncodeError` at serialization can
   escape as an HTTP 500. Valid surrogate pairs and normal non-BMP text still
   work.
+- **Filesystem surrogateescape safety** — the same lone-surrogate policy is
+  applied to *filesystem-derived* strings. On POSIX, a filename with
+  undecodable bytes is decoded by Python as a lone surrogate (e.g.
+  `b"bad-\xff.txt"` -> `"bad-\udcff.txt"`), which strict UTF-8 JSON cannot
+  encode. Discovery (`list_files`, `search`) skips such entries so one
+  undecodable filename does not break a listing; direct reads of such a path
+  return the stable `path-excluded` error; and `INCLUDE_LOCAL_PATHS=1` debug
+  output omits unsafe local paths. One shared `text_safety` helper backs both
+  the incoming-JSON check and this filesystem check.
 - **Deterministic id precedence** — the JSON-RPC handler validates `jsonrpc`,
   `method`, then `id` type, then `params`, so an invalid id combined with
   malformed params returns exactly `-32600` with `id: null`.

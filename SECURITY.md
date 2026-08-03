@@ -107,6 +107,16 @@ The bridge enforces these properties:
     `notifications/*` method carrying an `id` is an error. Valid notifications
     receive `202 Accepted` with no body, as the MCP Streamable HTTP transport
     requires.
+14. Filesystem-derived surrogateescape names are never surfaced in JSON. On
+    POSIX, a filename with undecodable bytes is decoded by Python as a lone
+    surrogate (e.g. `b"bad-\xff.txt"` -> `"bad-\udcff.txt"`), which a strict
+    UTF-8 JSON encode cannot represent. Discovery (`list_files`, `search`)
+    skips such entries so one undecodable filename does not break a listing;
+    direct reads of such a path return the stable `path-excluded` error rather
+    than an unhandled `UnicodeEncodeError`; and `INCLUDE_LOCAL_PATHS=1` debug
+    output omits any unsafe local path instead of passing it to the JSON
+    serializer. The shared `text_safety` helper is the single policy behind
+    both this and the incoming-JSON lone-surrogate rejection.
 ## Browser-facing allowlists
 
 A page the operator merely visits can point a `fetch()` at `127.0.0.1`, so

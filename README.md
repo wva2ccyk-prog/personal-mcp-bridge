@@ -170,6 +170,14 @@ are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
   `POST /mcp` (this server never issues server-to-client requests) is rejected
   with `400 unexpected-json-rpc-response` rather than a misleading `-32600`
   with HTTP 200.
+- Filesystem names that Python decodes with `surrogateescape` (a POSIX
+  filename with undecodable bytes, e.g. `b"bad-\xff.txt"` -> `"bad-\udcff.txt"`)
+  are never surfaced in JSON, because a lone surrogate cannot be encoded to
+  strict UTF-8. Discovery (`list_files`, `search`) skips such entries so one
+  undecodable filename does not break a listing; direct reads of such a path
+  return the stable `path-excluded` error; and `INCLUDE_LOCAL_PATHS=1` debug
+  output omits any unsafe local path. The same `text_safety` helper backs the
+  incoming-JSON lone-surrogate rejection.
 - Tool arguments are validated server-side against each tool's schema, and
   `POST /call` uses the same exact-type validation, including its envelope:
   `tool` must be a non-empty string and `args` must be an object when
@@ -186,7 +194,8 @@ are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
   counts the requested path, the generated reference, the error code, and the
   file content as Python Unicode characters, plus a fixed conservative
   per-item allowance for structure. Once exhausted, remaining caller-supplied
-  paths are not emitted and a top-level `truncated` flag is set. The response
+  paths are not emitted and a top-level `truncated` flag is set (using the
+  budget exactly with nothing omitted is *not* truncation). The response
   reports `limits.max_payload_chars` / `limits.used_payload_chars`.
 - The MCP `initialize` handshake validates its parameters (`protocolVersion`
   non-empty string, `capabilities` object, `clientInfo` object with non-empty

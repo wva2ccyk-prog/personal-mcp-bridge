@@ -49,6 +49,27 @@ def _max_chars_schema(maximum: int) -> dict[str, Any]:
     }
 
 
+def _aggregate_payload_schema(maximum: int) -> dict[str, Any]:
+    """The ``read_multiple_files.max_chars`` schema.
+
+    ``max_chars`` is an aggregate caller-visible payload-string budget in
+    Python Unicode characters (path + generated reference + error code +
+    content + a fixed per-item allowance), not a serialized JSON or HTTP
+    response-size limit.
+    """
+    return {
+        "type": "integer",
+        "minimum": 1,
+        "maximum": maximum,
+        "description": (
+            "Aggregate caller-visible payload-string budget in Python Unicode "
+            "characters. Counts path, generated reference, error code, content, "
+            "and a fixed per-item allowance. This is not a serialized JSON or "
+            "HTTP response-size limit."
+        ),
+    }
+
+
 def _string_schema(
     description: str, *, max_length: int = MAX_STRING_ARG_LENGTH
 ) -> dict[str, Any]:
@@ -154,7 +175,10 @@ def tool_schemas(read_max_chars: int) -> list[dict[str, Any]]:
         },
         {
             "name": "read_multiple_files",
-            "description": "Read several files with per-file and total caps.",
+            "description": (
+                "Read several files with a per-file content cap and an aggregate "
+                "payload-string budget measured in Python Unicode characters."
+            ),
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -166,7 +190,7 @@ def tool_schemas(read_max_chars: int) -> list[dict[str, Any]]:
                         "maxItems": 50,
                     },
                     "max_chars_per_file": max_chars_schema,
-                    "max_chars": max_chars_schema,
+                    "max_chars": _aggregate_payload_schema(read_max_chars),
                 },
                 "required": ["root", "paths"],
                 "additionalProperties": False,

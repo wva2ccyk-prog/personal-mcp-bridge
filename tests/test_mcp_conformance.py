@@ -242,3 +242,28 @@ def test_tool_names_are_read_only(registry):
     """No write verb may appear in the dispatchable surface."""
     forbidden = ("write", "edit", "delete", "move", "exec", "run", "put", "patch")
     assert not [n for n in tool_names() if any(v in n for v in forbidden)]
+
+
+def test_read_multiple_files_max_chars_schema_describes_payload_budget():
+    """The MCP schema for read_multiple_files.max_chars must describe the
+    aggregate payload-string contract instead of the generic output cap."""
+    from personal_mcp_bridge.mcp import tool_schemas
+
+    schema = next(s for s in tool_schemas(1000) if s["name"] == "read_multiple_files")
+    desc = schema["inputSchema"]["properties"]["max_chars"]["description"]
+    assert "Python Unicode characters" in desc
+    assert "not a serialized JSON" in desc
+    # Case-insensitive: the sentence starts with "Aggregate ...".
+    assert "aggregate" in desc.lower()
+    # The tool description reflects the aggregate contract too.
+    assert "aggregate" in schema["description"]
+
+
+def test_read_file_max_chars_keeps_ordinary_output_description():
+    """read_file.max_chars keeps its ordinary output-character description."""
+    from personal_mcp_bridge.mcp import tool_schemas
+
+    schema = next(s for s in tool_schemas(1000) if s["name"] == "read_file")
+    desc = schema["inputSchema"]["properties"]["max_chars"]["description"]
+    assert "Maximum characters to return" in desc
+    assert "aggregate" not in desc
