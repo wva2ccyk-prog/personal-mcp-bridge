@@ -93,14 +93,41 @@ def test_unknown_method_returns_32601(registry):
     assert _code(_rpc(bridge, "tools/nope")) == -32601
 
 
-def test_notifications_receive_no_response_even_when_malformed(registry):
-    """JSON-RPC forbids answering a notification, whatever its envelope."""
-    for payload in (
-        {"method": "notifications/initialized"},
-        {"jsonrpc": "9.9", "method": "notifications/cancelled"},
-        {"jsonrpc": "2.0"},  # no id, no method
+def test_malformed_objects_without_id_are_answered_with_errors(registry):
+    """A malformed object is not a notification: the envelope is validated
+    before the id-absence check, so these receive JSON-RPC errors."""
+    for payload, expected_code, needle in (
+        ({}, -32600, "jsonrpc"),  # missing jsonrpc
+        ({"method": "notifications/initialized"}, -32600, "jsonrpc"),
+        ({"jsonrpc": "9.9", "method": "notifications/cancelled"}, -32600, "jsonrpc"),
+        ({"jsonrpc": "2.0"}, -32600, "method"),
+        ({"jsonrpc": "2.0", "method": 42}, -32600, "method"),
+        ({"jsonrpc": "2.0", "method": ""}, -32600, "method"),
+        ({"jsonrpc": "2.0", "method": "tools/list", "params": "x"}, -32602, "params"),
     ):
-        assert handle_json_rpc(None, payload) is None
+        response = handle_json_rpc(None, payload)
+        assert response is not None, f"{payload!r} must not be treated as a notification"
+        assert response["error"]["code"] == expected_code
+        assert needle in response["error"]["message"]
+
+
+@pytest.mark.parametrize(
+    "method",
+    ["notifications/initialized", "notifications/cancelled", "notifications/progress"],
+)
+def test_notification_methods_with_id_receive_an_error(registry, method):
+    """An id makes a request a request, even for notification-only methods."""
+    bridge = ReadOnlyBridge(registry)
+    response = _rpc(bridge, method, request_id=7)
+    assert response["error"]["code"] == -32600
+    assert "notification method must not include id" in response["error"]["message"]
+    assert response["id"] == 7
+
+
+def test_valid_notification_without_id_receives_no_response(registry):
+    bridge = ReadOnlyBridge(registry)
+    assert _rpc(bridge, "notifications/cancelled", include_id=False) is None
+    assert _rpc(bridge, "tools/list", include_id=False) is None
 
 
 # --------------------------------------------------------------------------- #
@@ -220,6 +247,8 @@ def test_unknown_tool_is_a_protocol_error(registry):
 def test_missing_tool_name_is_a_protocol_error(registry):
     bridge = ReadOnlyBridge(registry)
     response = _rpc(bridge, "tools/call", {"arguments": {}})
+    assert response["error"]["code"] == -32602
+    assert "name must be a string" in response["error"]["message"]
 
 # --------------------------------------------------------------------------- #
 # Valid calls: execution failures stay isError, successes stay clean
@@ -275,3 +304,77 @@ def test_schema_defaults_are_applied_before_dispatch(registry):
     # case_sensitive defaults to False, so the lowercase query matches.
     assert "error" not in response
     assert response["result"]["structuredContent"]["matches"]
+
+
+# --------------------------------------------------------------------------- #
+# MCP initialize parameters and protocol negotiation
+# --------------------------------------------------------------------------- #
+
+_INIT = {
+    "protocolVersion": "2025-06-18",
+    "capabilities": {},
+    "clientInfo": {"name": "test-client", "version": "1.0.0"},
+}
+
+
+def _init(bridge, params, request_id=1):
+    return _rpc(bridge, "initialize", params, request_id)
+
+
+def test_initialize_valid_request(registry):
+    bridge = ReadOnlyBridge(registry)
+    response = _init(bridge, _INIT)
+    assert "error" not in response
+    result = response["result"]
+    assert result["protocolVersion"] == "2025-06-18"
+    assert result["capabilities"] == {"tools": {}}
+    assert result["serverInfo"]["name"]
+    assert result["serverInfo"]["version"]
+
+
+@pytest.mark.parametrize(
+    ("params", "needle"),
+    [
+        (None, "protocolVersion must be a non-empty string"),  # no params at all
+        ({}, "protocolVersion must be a non-empty string"),
+        ({"protocolVersion": 7, "capabilities": {}, "clientInfo": {"name": "n", "version": "v"}}, "protocolVersion must be a non-empty string"),
+        ({"protocolVersion": "", "capabilities": {}, "clientInfo": {"name": "n", "version": "v"}}, "protocolVersion must be a non-empty string"),
+        ({"protocolVersion": "2025-06-18", "capabilities": "x", "clientInfo": {"name": "n", "version": "v"}}, "capabilities must be an object"),
+        ({"protocolVersion": "2025-06-18", "clientInfo": {"name": "n", "version": "v"}}, "capabilities must be an object"),
+        ({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": []}, "clientInfo must be an object"),
+        ({"protocolVersion": "2025-06-18", "capabilities": {}}, "clientInfo must be an object"),
+        ({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"version": "v"}}, "clientInfo.name must be a non-empty string"),
+        ({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "n"}}, "clientInfo.version must be a non-empty string"),
+        ({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": 9, "version": "v"}}, "clientInfo.name must be a non-empty string"),
+        ({"protocolVersion": "2025-06-18", "capabilities": {}, "clientInfo": {"name": "n", "version": []}}, "clientInfo.version must be a non-empty string"),
+    ],
+)
+def test_initialize_malformed_params_are_rejected(registry, params, needle):
+    bridge = ReadOnlyBridge(registry)
+    response = _init(bridge, params)
+    assert response["error"]["code"] == -32602
+    assert needle in response["error"]["message"]
+
+
+def test_initialize_supported_protocol_version_is_echoed(registry):
+    bridge = ReadOnlyBridge(registry)
+    response = _init(bridge, _INIT)
+    assert response["result"]["protocolVersion"] == "2025-06-18"
+
+
+def test_initialize_unsupported_protocol_version_selects_server_version(registry):
+    """The server must not claim an unsupported client version."""
+    bridge = ReadOnlyBridge(registry)
+    params = dict(_INIT, protocolVersion="1999-01-01")
+    response = _init(bridge, params)
+    assert "error" not in response
+    assert response["result"]["protocolVersion"] == "2025-06-18"
+
+
+def test_initialize_response_includes_server_name_and_version(registry):
+    bridge = ReadOnlyBridge(registry)
+    result = _init(bridge, _INIT)["result"]
+    assert isinstance(result["serverInfo"]["name"], str)
+    assert result["serverInfo"]["name"]
+    assert isinstance(result["serverInfo"]["version"], str)
+    assert result["serverInfo"]["version"]

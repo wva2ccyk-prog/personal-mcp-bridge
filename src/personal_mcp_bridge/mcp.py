@@ -321,6 +321,48 @@ def _json_rpc_error(request_id: Any, code: int, message: str) -> dict[str, Any]:
     }
 
 
+def _validate_initialize_params(params: dict[str, Any]) -> list[str]:
+    """Validate the MCP ``initialize`` request parameters.
+
+    The lifecycle handshake requires structured client and protocol
+    information; returning a fixed response without it would silently accept a
+    malformed request. Values are checked, never coerced.
+    """
+    problems: list[str] = []
+    protocol_version = params.get("protocolVersion")
+    if not isinstance(protocol_version, str) or not protocol_version:
+        problems.append("protocolVersion must be a non-empty string")
+    if not isinstance(params.get("capabilities"), dict):
+        problems.append("capabilities must be an object")
+    client_info = params.get("clientInfo")
+    if not isinstance(client_info, dict):
+        problems.append("clientInfo must be an object")
+    else:
+        if not isinstance(client_info.get("name"), str) or not client_info.get("name"):
+            problems.append("clientInfo.name must be a non-empty string")
+        if not isinstance(client_info.get("version"), str) or not client_info.get(
+            "version"
+        ):
+            problems.append("clientInfo.version must be a non-empty string")
+    return problems
+
+
+def _initialize_result(requested_version: str) -> dict[str, Any]:
+    """The ``initialize`` response for a requested protocol version.
+
+    A supported requested version is echoed back; an unsupported one is answered
+    with the server's own selected supported version, never with the client's.
+    This is distinct from the HTTP ``MCP-Protocol-Version`` header check, which
+    refuses the request outright (400) before dispatch.
+    """
+    agreed = requested_version if requested_version in SUPPORTED_PROTOCOL_VERSIONS else PROTOCOL_VERSION
+    return {
+        "protocolVersion": agreed,
+        "capabilities": {"tools": {}},
+        "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
+    }
+
+
 def tool_names() -> frozenset[str]:
     """Names the dispatcher accepts. Read-only by construction."""
     return frozenset(schema["name"] for schema in tool_schemas(1))
@@ -339,30 +381,24 @@ def handle_json_rpc(
     - The tool ran and failed (path outside a root, file missing) is a normal
       result carrying ``isError: true``, so the client can show the model what
       went wrong and let it retry with corrected arguments.
-    - A notification (no ``id``) never receives a response, even when its
-      envelope is malformed, because JSON-RPC forbids answering one.
+    - Only a *valid* envelope without an ``id`` is a notification and never
+      receives a response. A malformed object is not a notification: it gets
+      the normal JSON-RPC error response. The method-name prefix never decides
+      notification status; ``notifications/*`` with an ``id`` is an error.
     """
     if not isinstance(request, dict):
         return _json_rpc_error(
             None, -32600, "invalid-request: payload must be an object"
         )
-    method = request.get("method")
     request_id = request.get("id")
 
-    # JSON-RPC forbids responding to a notification, and a notification is
-    # defined by having no id. Keying off the method prefix alone meant
-    # notifications/cancelled drew an "id": null error response. The
-    # ``notifications/`` prefix is a MCP convention: those methods never
-    # expect a response either.
-    if "id" not in request or str(method or "").startswith("notifications/"):
-        return None
-
-    if "id" in request and not _valid_json_rpc_id(request_id):
-        return _json_rpc_error(None, -32600, "invalid-request: unsupported id type")
+    # 1. Envelope validation happens first, so malformed objects are answered
+    #    with errors instead of being swallowed as "notifications".
     if request.get("jsonrpc") != "2.0":
         return _json_rpc_error(
             request_id, -32600, "invalid-request: jsonrpc must be '2.0'"
         )
+    method = request.get("method")
     if not isinstance(method, str) or not method:
         return _json_rpc_error(
             request_id, -32600, "invalid-request: method must be a string"
@@ -373,14 +409,30 @@ def handle_json_rpc(
             request_id, -32602, "invalid-params: params must be an object"
         )
     params = params or {}
+    if "id" in request and not _valid_json_rpc_id(request_id):
+        # JSON-RPC: when the id itself cannot be detected, the response id is
+        # null rather than an echo of the invalid value.
+        return _json_rpc_error(None, -32600, "invalid-request: unsupported id type")
+
+    # 2. Only now is a request without an id classified as a notification.
+    if "id" not in request:
+        return None
+    if str(method).startswith("notifications/"):
+        # A notification-only method with an id is not a valid request.
+        return _json_rpc_error(
+            request_id,
+            -32600,
+            "invalid-request: notification method must not include id",
+        )
 
     try:
         if method == "initialize":
-            result = {
-                "protocolVersion": PROTOCOL_VERSION,
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": SERVER_NAME, "version": SERVER_VERSION},
-            }
+            problems = _validate_initialize_params(params)
+            if problems:
+                return _json_rpc_error(
+                    request_id, -32602, "invalid-params: " + "; ".join(problems)
+                )
+            result = _initialize_result(params["protocolVersion"])
         elif method == "tools/list":
             result = {"tools": tool_schemas(bridge.read_max_chars)}
         elif method == "tools/call":

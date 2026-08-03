@@ -162,13 +162,13 @@ def test_json_parsing_is_not_attempted_after_limit_is_crossed(registry, monkeypa
     assert status == 413
 
 
-def test_empty_body_preserves_existing_behavior(registry):
-    """An empty body parses as an empty object; with no ``id`` that is a
-    notification, so the server answers with 202 and no body."""
+def test_empty_body_is_rejected_not_treated_as_notification(registry):
+    """An empty body is not valid JSON and not a notification: HTTP 400,
+    never 202."""
     app = create_app(registry)
     status, body = asyncio.run(_post_asgi(app, [b""]))
-    assert status == 202
-    assert body == b""
+    assert status == 400
+    assert json_module.loads(body)["error"] == "invalid-json"
 
 
 def test_invalid_utf8_preserves_existing_behavior(registry):

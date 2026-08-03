@@ -155,6 +155,41 @@ def test_supported_protocol_version_header_is_accepted(registry):
     )
     assert response.status_code == 200
 
+# --------------------------------------------------------------------------- #
+# HTTP handling of malformed and empty requests
+# --------------------------------------------------------------------------- #
+
+
+def test_empty_http_body_does_not_return_202(registry):
+    response = _mcp_client(registry).post("/mcp", content=b"")
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid-json"
+
+
+def test_empty_json_object_over_http_does_not_return_202(registry):
+    """{} is not a valid Request Object, so it gets a JSON-RPC -32600 response
+    over HTTP 200 - never a 202 notification acceptance."""
+    response = _mcp_client(registry).post("/mcp", json={})
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+def test_malformed_jsonrpc_over_http_is_answered_not_swallowed(registry):
+    response = _mcp_client(registry).post(
+        "/mcp", json={"method": "notifications/initialized"}
+    )
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+
+
+def test_notification_method_with_id_over_http_gets_error(registry):
+    response = _mcp_client(registry).post(
+        "/mcp", json={"jsonrpc": "2.0", "id": 7, "method": "notifications/cancelled"}
+    )
+    assert response.status_code == 200
+    assert response.json()["error"]["code"] == -32600
+    assert response.json()["id"] == 7
+
 
 def test_unsupported_protocol_version_header_is_refused(registry):
     response = _mcp_client(registry).post(

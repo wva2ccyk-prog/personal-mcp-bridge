@@ -337,8 +337,12 @@ async def _json_body(request: Request, max_body_bytes: int) -> dict[str, Any] | 
         chunks.append(chunk)
         total += len(chunk)
     body = b"".join(chunks)
+    if not body:
+        # An empty body is not valid JSON and not a notification; it gets a
+        # plain HTTP 400, never 202.
+        return JSONResponse({"error": "invalid-json"}, status_code=400)
     try:
-        payload = json.loads(body.decode("utf-8") if body else "{}")
+        payload = json.loads(body.decode("utf-8"))
     except (UnicodeDecodeError, json.JSONDecodeError):
         return JSONResponse({"error": "invalid-json"}, status_code=400)
     if not isinstance(payload, dict):
