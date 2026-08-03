@@ -37,6 +37,10 @@ DEFAULT_MAX_MATCHES = 200
 #: Mirrors the ``maxItems`` in the ``read_multiple_files`` schema. Schemas are
 #: client-side hints, so the cap has to be enforced here as well.
 MAX_PATHS_PER_CALL = 50
+#: Per-item structural overhead (keys, separators, indices) charged against the
+#: ``read_multiple_files`` response budget so the advertised ``max_chars`` is a
+#: whole-response cap, not just a content cap.
+RESPONSE_ITEM_OVERHEAD = 64
 TEXT_EXTS = {
     ".txt", ".md", ".markdown", ".rst", ".csv", ".json", ".yaml", ".yml",
     ".toml", ".ini", ".cfg", ".log", ".py", ".js", ".ts", ".html", ".css",
@@ -418,10 +422,17 @@ class ReadOnlyBridge:
         max_chars_per_file: int | None = None,
         max_chars: int | None = None,
     ) -> dict:
-        """Read several files with per-file and total output caps.
+        """Read several files with per-file and total response caps.
 
         Each file is read through :meth:`read_file`, so document formats stay
         citation-aware and the secret-path policy is enforced per file.
+
+        ``max_chars`` is a *response* budget: it counts every string field the
+        caller will receive (the requested path, the generated reference, the
+        error code, and the file content) plus a small per-item structural
+        overhead. Items are added only while the budget permits; once it is
+        exhausted the remaining caller-supplied paths are not emitted and a
+        top-level ``truncated`` flag is set.
         """
         if len(paths) > MAX_PATHS_PER_CALL:
             raise ValueError(
@@ -435,39 +446,55 @@ class ReadOnlyBridge:
         )
         per_file = max_chars_per_file or min(total_limit, 4000)
         per_file = _bounded_int(per_file, default=4000, minimum=1, maximum=total_limit)
-        results = []
+        results: list[dict[str, Any]] = []
         used = 0
+        truncated = False
         for raw in paths:
-            item: dict[str, Any] = {"path": str(raw)}
+            path_str = str(raw)
             remaining = total_limit - used
-            if remaining <= 0:
-                item.update({"ok": False, "error": "total read cap exhausted"})
-                results.append(item)
-                continue
+            # A caller-controlled path alone can consume the budget; reserve
+            # room for the item's structural overhead before reading content.
+            if remaining < RESPONSE_ITEM_OVERHEAD + len(path_str):
+                truncated = True
+                break
             try:
-                data = self.read_file(alias, str(raw), max_chars=min(per_file, remaining))
-                text = data["content"]
-                used += len(text)
-                item.update(
-                    {
-                        "ok": True,
-                        "ref": data["ref"],
-                        "content": text,
-                        "truncated": data["truncated"],
-                    }
+                data = self.read_file(
+                    alias, path_str, max_chars=min(per_file, remaining)
                 )
             except Exception as exc:  # per-file failures should not hide other files
                 # Route through the shared classifier so a raw OS exception
                 # (which may embed an absolute path, an environment value, or a
                 # token) never reaches the caller inside the aggregate result.
-                item.update({"ok": False, "error": classify_exception(exc).code})
-            results.append(item)
+                code = classify_exception(exc).code
+                cost = RESPONSE_ITEM_OVERHEAD + len(path_str) + len(code)
+                if used + cost > total_limit:
+                    truncated = True
+                    break
+                used += cost
+                results.append({"ok": False, "path": path_str, "error": code})
+                continue
+            text = data["content"]
+            ref = data["ref"]
+            cost = RESPONSE_ITEM_OVERHEAD + len(path_str) + len(ref) + len(text)
+            if used + cost > total_limit:
+                truncated = True
+                break
+            used += cost
+            results.append(
+                {
+                    "ok": True,
+                    "path": path_str,
+                    "ref": ref,
+                    "content": text,
+                    "truncated": data["truncated"],
+                }
+            )
         return {
             "files": results,
+            "truncated": truncated or used >= total_limit,
             "limits": {
                 "max_chars": total_limit,
                 "used_chars": used,
-                "truncated": used >= total_limit,
             },
         }
 

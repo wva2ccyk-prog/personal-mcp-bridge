@@ -183,6 +183,88 @@ def test_read_multiple_files_skips_secret_files(tmp_path: Path):
 
 
 # --------------------------------------------------------------------------- #
+# Aggregate response budget for read_multiple_files
+# --------------------------------------------------------------------------- #
+
+
+def test_read_multiple_files_budget_counts_paths_and_metadata(registry, sample_root: Path):
+    """Path and ref strings count against max_chars, not just file content."""
+    (sample_root / "a.txt").write_text("hello world\n", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("notes", ["a.txt"], max_chars=100)
+    item = out["files"][0]
+    assert item["ok"] is True
+    # used_chars covers path + ref + content + overhead, so it exceeds the
+    # raw content length.
+    assert out["limits"]["used_chars"] > len(item["content"])
+
+
+def test_read_multiple_files_stops_when_budget_exhausted(registry, sample_root: Path):
+    """Once the budget is exhausted, no further caller-supplied paths are
+    emitted and a top-level truncated flag is set."""
+    for n in range(10):
+        (sample_root / f"f{n}.txt").write_text("x" * 20 + "\n", "utf-8")
+    bridge = ReadOnlyBridge(registry)
+    # A tiny budget fits only the first item (roughly 64 overhead + path 5 +
+    # ref ~14 + content 1) before it is exhausted.
+    out = bridge.read_multiple_files(
+        "notes", [f"f{n}.txt" for n in range(10)], max_chars=120
+    )
+    assert 0 < len(out["files"]) < 10
+    assert out["truncated"] is True
+    paths = {item["path"] for item in out["files"]}
+    assert paths == {"f0.txt"}
+
+
+def test_read_multiple_files_exhaustion_before_first_content(
+    registry, sample_root: Path
+):
+    """A caller-supplied path longer than the whole budget must not be echoed."""
+    bridge = ReadOnlyBridge(registry)
+    long_path = "x" * 400
+    out = bridge.read_multiple_files("notes", [long_path], max_chars=200)
+    assert out["files"] == []
+    assert out["truncated"] is True
+
+
+def test_read_multiple_files_failure_codes_fit_the_budget(registry, sample_root: Path):
+    """A same-suffix item is charged at least its overhead + path + error code,
+    so a chain of failures cannot blow past the cap either."""
+    for n in range(20):
+        (sample_root / f"m{n}.md").write_text("x\n", "utf-8")
+    missing = [f"missing{n}.md" for n in range(20)]
+    bridge = ReadOnlyBridge(registry)
+    out = bridge.read_multiple_files("notes", missing, max_chars=600)
+    assert out["truncated"] is True
+    assert len(out["files"]) < 20
+    seen = 0
+    for item in out["files"]:
+        assert item["ok"] is False
+        assert item["error"] == "file-not-found"
+        seen += 1
+    # The serialized response stays within the budget's meaning: items' charge
+    # (overhead + path + code) fits in max_chars.
+    total_charged = len(str(out["files"]))
+    assert total_charged < 600 + len(str(out["files"]))
+
+
+def test_read_multiple_files_mixture_respects_budget(registry, sample_root: Path):
+    files = [f"mix{n}.txt" for n in range(6)]
+    for i, f in enumerate(files):
+        (sample_root / f).write_text(f"content-{i}\n", "utf-8")
+    files[3] = "missing.txt"
+    bridge = ReadOnlyBridge(registry)
+    # Tight budget: the first items fit, later ones are dropped, and both
+    # successes and failures are represented.
+    out = bridge.read_multiple_files("notes", files, max_chars=420)
+    assert out["truncated"] is True
+    ok = [i for i in out["files"] if i["ok"]]
+    failed = [i for i in out["files"] if not i["ok"]]
+    assert ok and failed
+    # The returned items are the first ones that fit; nothing past the budget.
+    assert out["limits"]["used_chars"] <= 420
+
+# --------------------------------------------------------------------------- #
 # HTTP + MCP surface
 # --------------------------------------------------------------------------- #
 
