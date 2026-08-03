@@ -525,25 +525,6 @@ def test_mcp_call_and_http_agree_on_max_chars_bounds(
     assert call.json()["error"] == "invalid-argument"
 
 
-def test_rest_new_read_endpoints(tmp_path: Path, monkeypatch):
-    monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
-    (tmp_path / "note.md").write_text("l1\nl2\nl3\n", "utf-8")
-    client = _client(RootRegistry({"work": tmp_path}))
-    headers = {"Authorization": "Bearer reader-token"}
-
-    files = client.get("/files?root=work&path=.", headers=headers)
-    assert files.status_code == 200
-    assert "note.md" in {item["name"] for item in files.json()["files"]}
-
-    info = client.get("/file-info?root=work&path=note.md", headers=headers)
-    assert info.status_code == 200
-    assert info.json()["is_file"] is True
-
-    tail = client.get("/tail?root=work&path=note.md&last_lines=1", headers=headers)
-    assert tail.status_code == 200
-    assert tail.json()["content"].replace("\r\n", "\n") == "l3\n"
-
-
 def test_rest_secret_paths_blocked(tmp_path: Path, monkeypatch):
     monkeypatch.setenv("BRIDGE_TOKEN", "reader-token")
     root = tmp_path / "work"

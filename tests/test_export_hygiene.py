@@ -159,3 +159,23 @@ def test_excluded_dirs_absent(forbidden_dir):
     assert not (EXPORT_ROOT / forbidden_dir).exists(), (
         f"{forbidden_dir}/ must not exist in the public export"
     )
+
+
+def test_no_duplicate_top_level_test_function_names():
+    """A module must not define the same top-level ``test_*`` function more than
+    once: a later definition silently overrides the earlier one, so one test
+    disappears from collection and the pass count is misleading."""
+    import ast
+
+    tests_dir = EXPORT_ROOT / "tests"
+    offenders = []
+    for path in sorted(tests_dir.glob("test_*.py")):
+        tree = ast.parse(path.read_text("utf-8"))
+        seen: dict[str, int] = {}
+        for node in tree.body:
+            if isinstance(node, ast.FunctionDef) and node.name.startswith("test_"):
+                seen[node.name] = seen.get(node.name, 0) + 1
+        for name, count in seen.items():
+            if count > 1:
+                offenders.append(f"{path.name}: {name} defined {count} times")
+    assert offenders == [], f"duplicate test function names: {offenders}"
