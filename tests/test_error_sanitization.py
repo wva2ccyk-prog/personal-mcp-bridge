@@ -111,9 +111,12 @@ def test_http_internal_error_hides_paths_and_token(
     assert str(root) not in text
     assert FAKE_TOKEN not in text
     assert str(tmp) not in text
-    # The detail went to the server log instead.
+    # The log carries the exception type, a stack frame, and an incident id -
+    # but never the raw exception message (which holds the token/path).
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
     assert "boom" in caplog.text
-    assert FAKE_TOKEN in caplog.text
 
 
 def test_call_internal_error_hides_paths_and_token(
@@ -137,7 +140,9 @@ def test_call_internal_error_hides_paths_and_token(
     assert response.json() == {"error": "internal-error"}
     text = response.text
     assert str(root) not in text and FAKE_TOKEN not in text and str(tmp) not in text
-    assert FAKE_TOKEN in caplog.text
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_mcp_tool_error_hides_paths_and_token(
@@ -172,7 +177,9 @@ def test_mcp_tool_error_hides_paths_and_token(
     assert response["result"]["isError"] is True
     assert text == "internal-error"
     assert str(root) not in text and FAKE_TOKEN not in text and str(tmp) not in text
-    assert FAKE_TOKEN in caplog.text
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_json_rpc_internal_error_hides_paths_and_token(
@@ -199,7 +206,9 @@ def test_json_rpc_internal_error_hides_paths_and_token(
     assert response["error"]["message"] == "internal-error"
     text = str(response)
     assert str(root) not in text and FAKE_TOKEN not in text and str(tmp) not in text
-    assert FAKE_TOKEN in caplog.text
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 # --------------------------------------------------------------------------- #
 # read_multiple_files: aggregate results are sanitized per file
@@ -237,7 +246,9 @@ def test_read_multiple_files_sanitizes_unexpected_errors(
         assert str(root) not in text
         assert FAKE_TOKEN not in text
         assert str(tmp) not in text
-    assert FAKE_TOKEN in caplog.text
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_mcp_read_multiple_files_sanitizes_unexpected_errors(
@@ -269,7 +280,9 @@ def test_mcp_read_multiple_files_sanitizes_unexpected_errors(
     assert text == "internal-error"
     assert str(root) not in str(response) and FAKE_TOKEN not in str(response)
     assert str(tmp) not in str(response)
-    assert FAKE_TOKEN in caplog.text
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 def test_call_read_multiple_files_sanitizes_unexpected_errors(
@@ -297,7 +310,9 @@ def test_call_read_multiple_files_sanitizes_unexpected_errors(
     assert body["files"][0]["error"] == "internal-error"
     assert str(root) not in response.text and FAKE_TOKEN not in response.text
     assert str(tmp) not in response.text
-    assert FAKE_TOKEN in caplog.text
+    assert FAKE_TOKEN not in caplog.text
+    assert "internal error incident=" in caplog.text
+    assert "RuntimeError" in caplog.text
 
 
 @pytest.mark.parametrize(
