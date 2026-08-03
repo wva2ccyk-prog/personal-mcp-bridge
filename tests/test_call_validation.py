@@ -67,6 +67,32 @@ def test_call_valid_list_roots(registry):
     assert response.json()["roots"] == [{"alias": "notes"}]
 
 
+def test_call_start_line_out_of_range_is_rejected(registry):
+    """The schema and the /call route must agree: values above the documented
+    maximum are refused, not silently clamped."""
+    for bad in (1_000_001, 0, True):
+        response = _client(registry).post(
+            "/call",
+            json={
+                "tool": "read_file_range",
+                "args": {"root": "notes", "path": "welcome.md", "start_line": bad},
+            },
+        )
+        assert response.status_code == 400
+        assert response.json()["error"] == "invalid-argument"
+
+
+def test_call_long_path_is_rejected(registry):
+    response = _client(registry).post(
+        "/call",
+        json={
+            "tool": "read_file",
+            "args": {"root": "notes", "path": "x" * 1025},
+        },
+    )
+    assert response.status_code == 400
+    assert response.json()["error"] == "invalid-argument"
+
 def test_call_valid_read_file(registry):
     response = _client(registry).post(
         "/call",

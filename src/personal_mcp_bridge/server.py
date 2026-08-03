@@ -43,6 +43,7 @@ from .config import load_settings
 from .errors import classify_exception
 from .fs_safety import PathSafetyError
 from .mcp import (
+    MAX_START_LINE,
     SUPPORTED_PROTOCOL_VERSIONS,
     handle_json_rpc,
     looks_like_json_rpc_response,
@@ -275,6 +276,30 @@ def _query_int(request: Request, name: str) -> int | None:
         raise ValueError(f"{name} must be an integer")
 
 
+def _query_bounded_int(
+    request: Request, name: str, default: int, minimum: int, maximum: int
+) -> int:
+    """Parse one integer query parameter and enforce its documented bounds.
+
+    Out-of-range values raise ``ValueError`` (mapped to 400 invalid-argument)
+    instead of being silently clamped, matching the MCP schema validation so a
+    client sees the same refusal on every surface.
+    """
+    raw = request.query_params.get(name)
+    if raw is None or raw == "":
+        value = default
+    else:
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be an integer")
+        if not (minimum <= value <= maximum):
+            raise ValueError(
+                f"{name} must be between {minimum} and {maximum}"
+            )
+    return value
+
+
 def _search_payload(result: SearchResult) -> dict:
     return {
         "query": result.query,
@@ -433,8 +458,12 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                 bridge.read_file_range(
                     request.query_params.get("root", ""),
                     request.query_params.get("path", ""),
-                    start_line=int(request.query_params.get("start_line", "1")),
-                    line_count=int(request.query_params.get("line_count", "120")),
+                    start_line=_query_bounded_int(
+                        request, "start_line", 1, 1, MAX_START_LINE
+                    ),
+                    line_count=_query_bounded_int(
+                        request, "line_count", 120, 1, 1000
+                    ),
                     max_chars=_query_int(request, "max_chars"),
                 )
             )
@@ -450,7 +479,9 @@ def create_app(registry: RootRegistry | None = None) -> Starlette:
                 bridge.tail_file(
                     request.query_params.get("root", ""),
                     request.query_params.get("path", ""),
-                    last_lines=int(request.query_params.get("last_lines", "120")),
+                    last_lines=_query_bounded_int(
+                        request, "last_lines", 120, 1, 2000
+                    ),
                     max_chars=_query_int(request, "max_chars"),
                 )
             )

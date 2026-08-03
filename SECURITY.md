@@ -73,15 +73,34 @@ The bridge enforces these properties:
     `rate_limit_per_minute` values, so the runtime behavior in public mode
     (where an unset variable still applies the finite default) is not
     misreported.
-11. Stable error codes. All caller-facing errors use documented codes
-    (`path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
-    `permission-denied`, `unknown-root`, `archive-rejected`, `unknown-tool`,
-    `internal-error`) instead of raw exception text. This includes the
-    per-file results of `read_multiple_files`, which would otherwise carry a
-    raw OS exception inside a successful aggregate result. Unexpected failures
-    are logged with their traceback and reported only as `internal-error`, so
-    an OS-level exception can never leak an absolute local path, an
-    environment value, or a token.
+11. Stable, categorized error codes. Error codes fall into four categories,
+    each documented here; no single enum claims to cover every surface.
+    - **Tool execution errors** (produced by `classify_exception` for bridge
+      operations, including `read_multiple_files` per-file results):
+      `path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
+      `permission-denied`, `unknown-root`, `archive-rejected`,
+      `internal-error`.
+    - **HTTP transport / input errors**: `invalid-json`,
+      `invalid-content-length`, `request-body-too-large`,
+      `json-object-required`, `unexpected-json-rpc-response`.
+    - **Authentication / exposure errors**: `token-in-url-refused`,
+      `invalid-token`, `host-not-allowed`, `origin-not-allowed`,
+      `generic /call is localhost-only`.
+    - **Rate-limit errors**: `rate-limited` (HTTP 429 with `Retry-After`).
+    `POST /call` uses `invalid-argument` for invalid envelopes and
+    `unknown-tool` for unknown tools. Caller-facing responses never include
+    raw exception text; unexpected exceptions are logged with the exception
+    type, stack frames, and an incident id (never the raw exception message,
+    which may embed tokens or paths) and reported only as `internal-error`.
+13. Strict input parsing. HTTP JSON bodies are parsed with non-standard
+    constants (`NaN`, `Infinity`, `-Infinity`) rejected, and parser errors
+    (`UnicodeDecodeError`, `JSONDecodeError`, `ValueError`, `RecursionError`)
+    map to `400 invalid-json` rather than an unhandled server error. Request
+    bodies accumulate into one bounded buffer, so a many-chunk request stays
+    close to the configured limit in memory. JSON-RPC response objects
+    arriving on `POST /mcp` (this server never issues server-to-client
+    requests) are rejected with `400 unexpected-json-rpc-response` instead of
+    a misleading `-32600` with HTTP 200.
 12. Notification handling. Only a *valid* JSON-RPC envelope without an `id` is
     treated as a notification: malformed objects are answered with JSON-RPC
     errors instead of being swallowed, an empty HTTP body returns `400`, and a

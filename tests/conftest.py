@@ -54,6 +54,10 @@ def _clean_env(monkeypatch: pytest.MonkeyPatch) -> None:
         "BRIDGE_DOC_MAX_MEMBER_BYTES",
         "BRIDGE_DOC_MAX_COMPRESSION_RATIO",
         "BRIDGE_LIST_FILES_MAX_ENTRIES",
+        # Compatibility aliases for the limits above
+        "BRIDGE_MAX_READ_CHARS",
+        "BRIDGE_MAX_READ_BYTES",
+        "BRIDGE_MAX_FILE_BYTES",
         # Document parser row/col caps
         "BRIDGE_XLSX_MAX_SHEETS",
         "BRIDGE_XLSX_MAX_ROWS",

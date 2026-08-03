@@ -86,6 +86,22 @@ model as documented and the safety model as implemented.
   explicitly.
 - `done` Expose the effective rate limit on `/health` (configured vs
   effective).
+- `done` Strict JSON parsing: non-finite constants rejected, parser errors map
+  to `400 invalid-json`, and non-finite JSON-RPC ids rejected.
+- `done` JSON-RPC response objects on `POST /mcp` rejected with
+  `400 unexpected-json-rpc-response` (no server-to-client requests exist).
+- `done` `tools/call.arguments` optional (omitted = `{}`), falsy values
+  rejected.
+- `done` Invalid JSON-RPC ids never reflected in error responses (id: null).
+- `done` Many-chunk body allocation bounded via a single `bytearray`.
+- `done` Unexpected exception messages removed from server logs (type +
+  frames + incident id only).
+- `done` `read_multiple_files` counts the whole response against `max_chars`
+  with a top-level `truncated` flag.
+- `done` Schema/runtime alignment: `start_line` maximum and 1024-char string
+  caps enforced on every surface; HTTP endpoints refuse instead of clamping.
+- `planned` Version bump to `0.4.0` (or the next appropriate version) as a
+  required pre-release step before publishing this branch as a release.
 
 - `exploring` Optional read-only listing of a directory's entries (still
   alias-scoped, still no traversal) if a concrete operator need appears.

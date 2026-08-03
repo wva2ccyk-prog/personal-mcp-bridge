@@ -6,6 +6,33 @@ to follow [Semantic Versioning](https://semver.org/spec/v2.0.0.html) once it
 leaves alpha.
 
 ## [Unreleased]
+### Security (protocol/input hardening round)
+- HTTP JSON parsing is strict: `NaN`, `Infinity`, and `-Infinity` are rejected
+  via `parse_constant`, and `UnicodeDecodeError`, `JSONDecodeError`,
+  `ValueError`, and `RecursionError` (e.g. deeply nested input) all map to
+  `400 invalid-json` instead of an unhandled server error. JSON-RPC ids accept
+  finite numbers only (non-finite floats are rejected).
+- An invalid or untrusted JSON-RPC id (object, array, boolean, non-finite
+  float) is never reflected in an error response: every early-envelope error
+  answers with `id: null`.
+- JSON-RPC response objects arriving on `POST /mcp` are rejected with
+  `400 unexpected-json-rpc-response` instead of being misrouted as malformed
+  requests with HTTP 200 (this server issues no server-to-client requests).
+- Unbounded per-chunk allocation is gone: request bodies accumulate into one
+  bounded `bytearray`, and the oversize error code is the stable
+  `request-body-too-large`.
+- Unexpected exception messages (which may embed tokens, environment values,
+  absolute paths, or file contents) are no longer written to logs. Only the
+  exception type, stack frames, and an incident id are logged; caller-facing
+  output stays `internal-error`.
+- `read_multiple_files` treats `max_chars` as a whole-response budget
+  (paths, refs, error codes, content, and per-item overhead), stops emitting
+  items once exhausted, and reports a top-level `truncated` flag.
+- String arguments are length-capped in the tool schemas (paths/queries at
+  1024 chars) and `read_file_range.start_line` carries its 1,000,000 maximum,
+  so MCP, `/call`, and the dedicated HTTP endpoints agree on bounds instead of
+  silently clamping.
+
 
 ### Security (review follow-up round)
 - `tail_file` no longer uses `deque(maxlen=...)`, whose silent auto-eviction

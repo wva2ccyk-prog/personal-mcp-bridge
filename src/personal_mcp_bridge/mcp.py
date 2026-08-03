@@ -31,6 +31,13 @@ PROTOCOL_VERSION = "2025-06-18"
 SUPPORTED_PROTOCOL_VERSIONS = ("2025-06-18",)
 SERVER_NAME = "personal-mcp-bridge"
 SERVER_VERSION = "0.3.0"
+#: Upper bound for caller-supplied string arguments (paths, queries). Paths are
+#: echoed back in responses, so the schema caps their length to keep aggregate
+#: responses bounded; the runtime clamps to the same value.
+MAX_STRING_ARG_LENGTH = 1024
+#: Runtime maximum for ``read_file_range.start_line``, mirrored in the schema so
+#: MCP and ``/call`` reject out-of-range values instead of silently clamping.
+MAX_START_LINE = 1_000_000
 
 
 def _max_chars_schema(maximum: int) -> dict[str, Any]:
@@ -42,8 +49,15 @@ def _max_chars_schema(maximum: int) -> dict[str, Any]:
     }
 
 
-def _string_schema(description: str) -> dict[str, Any]:
-    return {"type": "string", "description": description}
+def _string_schema(
+    description: str, *, max_length: int = MAX_STRING_ARG_LENGTH
+) -> dict[str, Any]:
+    """A string property schema with a bounded length.
+
+    Paths and queries are caller-controlled text echoed back in responses, so
+    the schema caps their length to keep aggregate responses bounded.
+    """
+    return {"type": "string", "description": description, "maxLength": max_length}
 
 
 def tool_schemas(read_max_chars: int) -> list[dict[str, Any]]:
@@ -100,7 +114,12 @@ def tool_schemas(read_max_chars: int) -> list[dict[str, Any]]:
                 "properties": {
                     "root": _string_schema("Root alias."),
                     "path": _string_schema("POSIX-style relative file path."),
-                    "start_line": {"type": "integer", "minimum": 1, "default": 1},
+                    "start_line": {
+                        "type": "integer",
+                        "minimum": 1,
+                        "maximum": MAX_START_LINE,
+                        "default": 1,
+                    },
                     "line_count": {
                         "type": "integer",
                         "minimum": 1,
@@ -142,7 +161,7 @@ def tool_schemas(read_max_chars: int) -> list[dict[str, Any]]:
                     "root": _string_schema("Root alias."),
                     "paths": {
                         "type": "array",
-                        "items": {"type": "string"},
+                        "items": _string_schema("POSIX-style relative file path."),
                         "minItems": 1,
                         "maxItems": 50,
                     },
@@ -233,6 +252,8 @@ def _validate_value(prop: dict[str, Any], value: Any, path: str) -> list[str]:
     if prop_type == "string":
         if not isinstance(value, str):
             problems.append(f"{path} must be a string")
+        elif "maxLength" in prop and len(value) > prop["maxLength"]:
+            problems.append(f"{path} must be at most {prop['maxLength']} characters")
     elif prop_type == "boolean":
         if not isinstance(value, bool):
             problems.append(f"{path} must be a boolean")
@@ -311,9 +332,10 @@ def _tool_result(payload: dict[str, Any]) -> dict[str, Any]:
 def _tool_error(message: str) -> dict[str, Any]:
     """A failed tool call, reported so the model can see and correct it.
 
-    ``message`` is a stable public error code (see ``errors.KNOWN_CODES``);
-    the underlying exception detail goes to the server log, never to the
-    client, so an OS error cannot leak an absolute local path.
+    ``message`` is a stable public error code produced by
+    :func:`errors.classify_exception`; the underlying exception detail goes to
+    the server log, never to the client, so an OS error cannot leak an
+    absolute local path.
     """
     return {"content": [{"type": "text", "text": message}], "isError": True}
 

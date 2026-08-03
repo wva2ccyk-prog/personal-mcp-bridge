@@ -482,3 +482,76 @@ def test_falsy_arguments_values_are_rejected_not_collapsed(registry, bad_args):
     )
     assert response["error"]["code"] == -32602
     assert "arguments must be an object" in response["error"]["message"]
+
+
+# --------------------------------------------------------------------------- #
+# Schema/runtime alignment: start_line bounds and string maxLength
+# --------------------------------------------------------------------------- #
+
+
+@pytest.mark.parametrize(
+    ("start_line", "expected"),
+    [
+        (1, "ok"),
+        (1_000_000, "ok"),
+        (1_000_001, "reject"),
+        (0, "reject"),
+        (True, "reject"),  # bool is not an integer
+    ],
+)
+def test_start_line_bounds_are_enforced_in_schema(registry, start_line, expected):
+    bridge = ReadOnlyBridge(registry)
+    response = _call(
+        bridge,
+        "read_file_range",
+        {"root": "notes", "path": "welcome.md", "start_line": start_line},
+    )
+    if expected == "ok":
+        assert "error" not in response
+    else:
+        assert response["error"]["code"] == -32602
+
+
+def test_long_string_arguments_are_rejected_by_schema(registry):
+    bridge = ReadOnlyBridge(registry)
+    long_path = "x" * 1025
+    response = _call(bridge, "read_file", {"root": "notes", "path": long_path})
+    assert response["error"]["code"] == -32602
+    assert "at most 1024" in response["error"]["message"]
+
+
+def test_long_paths_item_is_rejected_by_schema(registry):
+    bridge = ReadOnlyBridge(registry)
+    response = _call(
+        bridge,
+        "read_multiple_files",
+        {"root": "notes", "paths": ["ok.md", "y" * 1025]},
+    )
+    assert response["error"]["code"] == -32602
+    assert "at most 1024" in response["error"]["message"]
+
+
+# --------------------------------------------------------------------------- #
+# Environment isolation: compatibility aliases are cleared by the autouse fixture
+# --------------------------------------------------------------------------- #
+
+
+def test_compatibility_aliases_do_not_leak_from_shell(monkeypatch):
+    """The autouse _clean_env fixture clears every variable below before this
+    test runs; if the invoking shell set one, the first assertion fails. The
+    aliases are still honoured when set explicitly."""
+    from personal_mcp_bridge.config import (
+        DEFAULT_READ_MAX_CHARS,
+        DEFAULT_SEARCH_MAX_FILE_BYTES,
+        load_settings,
+    )
+
+    settings = load_settings()
+    assert settings.read_max_chars == DEFAULT_READ_MAX_CHARS
+    assert settings.search_max_file_bytes == DEFAULT_SEARCH_MAX_FILE_BYTES
+
+    monkeypatch.setenv("BRIDGE_MAX_READ_CHARS", "777")
+    monkeypatch.setenv("BRIDGE_MAX_FILE_BYTES", "888")
+    settings = load_settings()
+    assert settings.read_max_chars == 777
+    assert settings.search_max_file_bytes == 888

@@ -146,23 +146,46 @@ are refused before parsing (`BRIDGE_DOC_MAX_FILE_BYTES`).
   notification: it receives a JSON-RPC error response (`-32600`/`-32602`), and
   an empty HTTP body returns `400 invalid-json`. A `notifications/*` method
   carrying an `id` is an error (`-32600`), never a silent 202.
-- Error responses use stable codes rather than raw exception text:
-  `path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
-  `permission-denied`, `unknown-root`, `archive-rejected`, `unknown-tool`,
-  and `internal-error`. Unexpected failures are logged server-side with their
-  traceback and surfaced only as `internal-error`, so an OS-level exception
-  can never leak an absolute local path. This applies to HTTP endpoints,
-  `POST /call`, MCP tool results, JSON-RPC internal errors, and per-file
-  results of `read_multiple_files`.
+- Error responses use stable codes, grouped into categories, rather than raw
+  exception text:
+  - **Tool execution** (including `read_multiple_files` per-file results):
+    `path-excluded`, `file-not-found`, `not-a-directory`, `invalid-argument`,
+    `permission-denied`, `unknown-root`, `archive-rejected`, `internal-error`.
+  - **HTTP transport / input**: `invalid-json`, `invalid-content-length`,
+    `request-body-too-large`, `json-object-required`,
+    `unexpected-json-rpc-response`.
+  - **Authentication / exposure**: `token-in-url-refused`, `invalid-token`,
+    `host-not-allowed`, `origin-not-allowed`, `generic /call is localhost-only`.
+  - **Rate limit**: `rate-limited` (HTTP 429 with `Retry-After`).
+  `POST /call` uses `invalid-argument` for invalid envelopes and
+  `unknown-tool` for unknown tools. Unexpected failures are logged with the
+  exception type, stack frames, and an incident id (never the raw exception
+  message, which may embed tokens or paths) and surfaced only as
+  `internal-error`, so an OS-level exception can never leak an absolute local
+  path.
+- JSON bodies are parsed strictly: `NaN`/`Infinity`/`-Infinity` are rejected
+  and parser errors map to `400 invalid-json` (never an unhandled 500). Bodies
+  accumulate into one bounded buffer, so a many-chunk request stays close to
+  the configured limit in memory. A JSON-RPC response object arriving on
+  `POST /mcp` (this server never issues server-to-client requests) is rejected
+  with `400 unexpected-json-rpc-response` rather than a misleading `-32600`
+  with HTTP 200.
 - Tool arguments are validated server-side against each tool's schema, and
   `POST /call` uses the same exact-type validation, including its envelope:
   `tool` must be a non-empty string and `args` must be an object when
-  present — no `str()` coercion and no collapsing of falsy `args` values.
-  Missing required properties, unknown properties, wrong types (a string is
-  not a boolean, a boolean is not an integer), out-of-range integers, and bad
-  array items are refused with an `invalid-params` error. A tool that runs
-  and fails (missing file, excluded path, unknown root) stays a normal MCP
-  result with `isError: true`.
+  present — no `str()` coercion and no collapsing of falsy `args`. MCP
+  `tools/call.arguments` is optional (omitted means `{}`); falsy values are
+  rejected. Missing required properties, unknown properties, wrong types (a
+  string is not a boolean, a boolean is not an integer), out-of-range integers
+  (e.g. `start_line` above `1000000`), over-length strings (paths capped at
+  1024 chars), and bad array items are refused with an `invalid-params` error.
+  A tool that runs and fails (missing file, excluded path, unknown root) stays
+  a normal MCP result with `isError: true`.
+- `read_multiple_files` treats `max_chars` as a whole-response budget: it
+  counts the requested path, the generated reference, the error code, the file
+  content, and a small per-item overhead. Once exhausted, remaining
+  caller-supplied paths are not emitted and a top-level `truncated` flag is
+  set.
 - The MCP `initialize` handshake validates its parameters (`protocolVersion`
   non-empty string, `capabilities` object, `clientInfo` object with non-empty
   `name`/`version`) and rejects malformed requests with `-32602`. A supported

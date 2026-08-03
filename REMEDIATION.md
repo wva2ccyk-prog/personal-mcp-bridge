@@ -861,3 +861,35 @@ A second review found additional correctness issues, all fixed in this round:
 
 The MCP surface remains a stateless subset (handshake, tools, notifications);
 full lifecycle/session conformance is not claimed.
+
+## 12. Review round three.
+
+A third review found protocol and input-hardening issues, all fixed in this
+round:
+
+- **Strict JSON parsing** — `NaN`/`Infinity`/`-Infinity` are rejected and
+  parser errors (`ValueError`, `RecursionError`, ...) map to `400 invalid-json`
+  rather than an unhandled 500; JSON-RPC ids accept finite floats only.
+- **Safe response ids** — an invalid/untrusted id is never reflected in an
+  early-envelope error; the response id is `null`.
+- **JSON-RPC response objects** on `POST /mcp` are rejected with
+  `400 unexpected-json-rpc-response` (no server-to-client requests exist to
+  correlate).
+- **`tools/call.arguments` is optional** — omitted means `{}`; falsy values
+  are rejected, matching `/call`.
+- **Many-chunk body bounds** — bodies accumulate into one `bytearray`; the
+  stable `request-body-too-large` code replaces an interpolated message.
+- **Secret-free logs** — unexpected exception messages are not logged; only
+  type, frames, and an incident id are.
+- **Aggregate response budget** — `read_multiple_files` counts paths, refs,
+  error codes, content, and overhead against `max_chars`, with a top-level
+  `truncated` flag.
+- **Schema/runtime alignment** — `start_line` carries its 1,000,000 maximum
+  and string args are capped at 1024 chars; the HTTP endpoints refuse
+  out-of-range values instead of clamping.
+- **Error-code documentation** — codes are documented by category (tool
+  execution, HTTP transport/input, auth/exposure, rate limit) instead of a
+  single over-broad enum.
+
+The package remains at `0.3.0` while the PR is under review; a version bump is
+a required pre-release step.

@@ -265,6 +265,37 @@ def test_range_memory_stays_bounded_for_no_newline_file(registry, sample_root: P
 
 def test_utf8_char_straddling_64k_chunk_decodes_correctly(registry, sample_root: Path):
     """The default 64 KiB chunk cuts a 3-byte character in half."""
+def test_http_read_range_start_line_bounds_are_enforced(registry, sample_root: Path):
+    """Direct HTTP handling must refuse out-of-range start_line/line_count
+    with invalid-argument instead of silently clamping them."""
+    from starlette.testclient import TestClient
+
+    from personal_mcp_bridge.server import create_app
+
+    client = TestClient(
+        create_app(registry), client=("127.0.0.1", 1), base_url="http://127.0.0.1:8787"
+    )
+    for params, bad in (
+        ({"start_line": "1000001"}, "start_line"),
+        ({"start_line": "0"}, "start_line"),
+        ({"start_line": "not-a-number"}, "start_line"),
+        ({"line_count": "1001"}, "line_count"),
+        ({"line_count": "0"}, "line_count"),
+    ):
+        response = client.get(
+            "/read-range",
+            params={"root": "notes", "path": "welcome.md", **params},
+        )
+        assert response.status_code == 400, params
+        assert response.json()["error"] == "invalid-argument"
+
+    ok = client.get(
+        "/read-range",
+        params={"root": "notes", "path": "welcome.md", "start_line": "1000000"},
+    )
+    assert ok.status_code == 200
+    assert ok.json()["total_lines"] == 2
+
     (sample_root / "straddle.txt").write_bytes(
         b"a" * 65535 + "한".encode("utf-8") + b"\nrest"
     )
